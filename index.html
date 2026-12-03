@@ -162,6 +162,10 @@
         </label>
         <label class="check"><input type="checkbox" id="solidBack" checked> Back layer is the full picture</label>
         <label class="check"><input type="checkbox" id="fillHidden" checked> Fill hidden areas with surrounding scenery</label>
+        <label class="field" title="Also replaces each layer's pixels this close to anything in front of it with the clean fill, so no light outline of the front object is left behind it">
+          <span>Clean edges behind objects <output id="cleanEdgeOut"></output></span>
+          <input type="range" id="cleanEdge" min="0" max="40" value="10">
+        </label>
         <label class="field">
           <span>Bleed (overlap) <output id="bleedOut"></output></span>
           <input type="range" id="bleed" min="0" max="40" value="2">

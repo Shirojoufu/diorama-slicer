@@ -371,6 +371,7 @@ function exportOptions() {
     cumulative: $('#style').value === 'cumulative',
     solidBack: $('#solidBack').checked,
     fillHidden: $('#fillHidden').checked,
+    cleanEdge: num('cleanEdge'),
     bleed: num('bleed'),
     border: num('border'),
     feather: num('feather'),
@@ -394,7 +395,7 @@ function buildLayer(i, o = exportOptions()) {
   const px = out.data;
   if (!inRegion) return out;
 
-  let fill = null;
+  let fill = null, behind = null;
   if (o.fillHidden && own > 0 && own < N) {
     // Fill from this layer's own pixels, but skip a thin rim next to other layers: rim
     // pixels carry blended object-edge colours that would smear glowing outlines into the
@@ -404,9 +405,21 @@ function buildLayer(i, o = exportOptions()) {
     for (let p = 0; p < N; p++) own_[p] = labels[p] === i ? 1 : 0;
     const rim = Math.max(3, Math.round(Math.max(W, H) / 250));
     const fromOthers = distanceFrom(Uint8Array.from(own_, (k) => 1 - k), W, H);
+    // "Clean edges behind objects": this layer's own pixels within cleanEdge px of anything
+    // in front of it are replaced by the fill too. They sit behind the front layer anyway,
+    // and they carry that object's blended edge (a light outline). Edges facing backwards —
+    // this layer's own visible outline — are left alone.
+    if (o.cleanEdge > 0 && i < S.n - 1) {
+      const front = new Uint8Array(N);
+      let anyFront = false;
+      for (let p = 0; p < N; p++) if (labels[p] > i) { front[p] = 1; anyFront = true; }
+      if (anyFront) behind = distanceFrom(front, W, H);
+    }
     let core = 0;
     const known = new Uint8Array(N);
-    for (let p = 0; p < N; p++) if (own_[p] && fromOthers[p] > rim) { known[p] = 1; core++; }
+    for (let p = 0; p < N; p++) {
+      if (own_[p] && fromOthers[p] > rim && (!behind || behind[p] > o.cleanEdge)) { known[p] = 1; core++; }
+    }
     fill = pushPullFill(rgba, core > 0 ? known : own_, W, H);
   }
 
@@ -421,7 +434,7 @@ function buildLayer(i, o = exportOptions()) {
     let r, g, b, a = 255;
     if (d > o.bleed) {                       // white cutting border
       r = g = b = 255;
-    } else if (fill && labels[p] !== i) {    // hidden / bleed area → filled scenery
+    } else if (fill && (labels[p] !== i || (behind && behind[p] <= o.cleanEdge))) { // hidden, bleed or cleaned edge → filled scenery
       r = fill[p * 4]; g = fill[p * 4 + 1]; b = fill[p * 4 + 2];
     } else {
       r = rgba[p * 4]; g = rgba[p * 4 + 1]; b = rgba[p * 4 + 2];
@@ -687,9 +700,9 @@ function bindOutputs() {
     despeckle: (v) => (+v ? v + ' px' : 'off'),
     smooth: (v) => v + ' px', snap: (v) => (v > 0 ? v + ' px' : 'off'), count: (v) => v,
     specks: (v) => (v > 0 ? `${v}×${v} px` : 'off'), brushSize: (v) => v + ' px', pickTol: (v) => v,
-    bleed: (v) => v + ' px', border: (v) => v + ' px', feather: (v) => v + ' px',
+    bleed: (v) => v + ' px', cleanEdge: (v) => (+v ? v + ' px' : 'off'), border: (v) => v + ' px', feather: (v) => v + ' px',
   };
-  const outId = { pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
+  const outId = { cleanEdge: 'cleanEdgeOut', pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
   for (const [id, f] of Object.entries(fmt)) {
     const upd = () => { $('#' + outId[id]).textContent = f($('#' + id).value); };
     $('#' + id).addEventListener('input', upd);
@@ -839,9 +852,9 @@ function init() {
 
   // export
   const PRESETS = {
-    card: { style: 'cumulative', solidBack: true, fillHidden: true, bleed: 4, border: 0, feather: 0, cutLine: false },
+    card: { style: 'cumulative', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 4, border: 0, feather: 0, cutLine: false },
     // each sheet carries only its own pixels, like the Paper Whale sample; clear perspex shows the layers behind
-    perspex: { style: 'exact', solidBack: true, fillHidden: true, bleed: 2, border: 0, feather: 0, cutLine: false },
+    perspex: { style: 'exact', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 2, border: 0, feather: 0, cutLine: false },
   };
   $('#preset').onchange = () => {
     const p = PRESETS[$('#preset').value];
@@ -853,7 +866,7 @@ function init() {
     }
     invalidate();
   };
-  for (const id of ['style', 'solidBack', 'fillHidden', 'bleed', 'border', 'feather', 'cutLine']) {
+  for (const id of ['style', 'solidBack', 'fillHidden', 'cleanEdge', 'bleed', 'border', 'feather', 'cutLine']) {
     $('#' + id).addEventListener('change', () => { $('#preset').value = 'custom'; invalidate(); });
   }
   $('#zipBtn').onclick = downloadZip;
