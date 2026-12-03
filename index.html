@@ -71,6 +71,12 @@
           <input type="range" id="despeckle" min="0" max="20" value="3">
         </label>
         <label class="check" title="After cutting, re-scans the layers for large objects floating in front of the scene (not touching the bottom edge) and moves each onto one layer, so it isn't sliced into strips"><input type="checkbox" id="wholeObjects" checked> Keep floating objects whole</label>
+        <label class="check" title="Runs Pick object automatically on every object-sized colour region, keeping each one whole on one layer"><input type="checkbox" id="autoPick" checked> Auto-pick objects</label>
+        <label class="field" title="How different neighbouring colours can be and still count as the same object">
+          <span>Auto-pick tolerance <output id="autoTolOut"></output></span>
+          <input type="range" id="autoTol" min="10" max="150" value="60">
+        </label>
+        <label class="check" title="Objects sitting on the back layer (clouds, a moon) move one layer forward onto their own sheet"><input type="checkbox" id="lift" checked> Lift objects off the back layer</label>
         <p class="hint">Drag the white handles on the depth histogram (below the image) to move where one layer ends and the next begins. Click a coloured band to select that layer.</p>
       </section>
 

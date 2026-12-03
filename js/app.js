@@ -1,6 +1,6 @@
 import {
   resample, resampleNearest, boxBlur, guidedFilter, kmeansCuts, fixCuts,
-  cleanupSpecks, smoothOutlines, addTexture, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
+  cleanupSpecks, smoothOutlines, addTexture, autoPickObjects, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
 } from './imageops.js';
 import { estimateDepth } from './depth.js';
 import { makeZip } from './zip.js';
@@ -231,6 +231,11 @@ function relabel() {
   snapToColours(base, S.rgba, W, H, S.n, num('colour'));
   cleanupSpecks(base, W, H, sp * sp);
   if ($('#wholeObjects').checked) keepObjectsWhole(base, W, H, S.n, Math.round(N * 0.005));
+  if ($('#autoPick').checked) {
+    S.autoObjects = autoPickObjects(colourChannels(), base, W, H, S.n, {
+      tol: num('autoTol'), minArea: Math.round(N * 0.002), maxArea: Math.round(N * 0.2), lift: $('#lift').checked,
+    });
+  }
   despeckle(base, W, H, S.n, num('despeckle'));
   smoothOutlines(base, W, H, S.n, num('outline'));
   cleanupSpecks(base, W, H, sp * sp); // smoothing can leave tiny slivers
@@ -654,20 +659,26 @@ function paintTo(e) {
   });
 }
 
-/** One click: select the object under the pointer by colour and move it onto the selected layer. */
-function pickAt(e) {
-  const { r, s } = viewScale();
-  const x = Math.floor((e.clientX - r.left) * s), y = Math.floor((e.clientY - r.top) * s);
-  if (x < 0 || y < 0 || x >= S.W || y >= S.H) return;
-  const N = S.W * S.H;
+/** Lightly blurred colour channels, shared by the object picker and auto-pick. */
+function colourChannels() {
   if (!S.col) {
+    const N = S.W * S.H;
     S.col = [0, 1, 2].map((c) => {
       const a = new Float32Array(N);
       for (let p = 0; p < N; p++) a[p] = S.rgba[p * 4 + c];
       return boxBlur(a, S.W, S.H, 1);
     });
   }
-  const mask = pickObject(S.col, S.W, S.H, y * S.W + x, num('pickTol'), Math.round(N * 0.02));
+  return S.col;
+}
+
+/** One click: select the object under the pointer by colour and move it onto the selected layer. */
+function pickAt(e) {
+  const { r, s } = viewScale();
+  const x = Math.floor((e.clientX - r.left) * s), y = Math.floor((e.clientY - r.top) * s);
+  if (x < 0 || y < 0 || x >= S.W || y >= S.H) return;
+  const N = S.W * S.H;
+  const mask = pickObject(colourChannels(), S.W, S.H, y * S.W + x, num('pickTol'), Math.round(N * 0.02));
   pushUndo();
   let n = 0;
   for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
@@ -729,9 +740,9 @@ function bindOutputs() {
     despeckle: (v) => (+v ? v + ' px' : 'off'),
     smooth: (v) => v + ' px', snap: (v) => (v > 0 ? v + ' px' : 'off'), count: (v) => v,
     specks: (v) => (v > 0 ? `${v}×${v} px` : 'off'), brushSize: (v) => v + ' px', pickTol: (v) => v,
-    bleed: (v) => v + ' px', cleanEdge: (v) => (+v ? v + ' px' : 'off'), border: (v) => v + ' px', feather: (v) => v + ' px',
+    bleed: (v) => v + ' px', autoTol: (v) => v, cleanEdge: (v) => (+v ? v + ' px' : 'off'), border: (v) => v + ' px', feather: (v) => v + ' px',
   };
-  const outId = { cleanEdge: 'cleanEdgeOut', pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
+  const outId = { autoTol: 'autoTolOut', cleanEdge: 'cleanEdgeOut', pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
   for (const [id, f] of Object.entries(fmt)) {
     const upd = () => { $('#' + outId[id]).textContent = f($('#' + id).value); };
     $('#' + id).addEventListener('input', upd);
@@ -799,7 +810,7 @@ function init() {
     autoCuts(); relabel();
   };
   $('#autoBtn').onclick = () => { autoCuts(); relabel(); };
-  $('#specks').onchange = $('#outline').onchange = $('#colour').onchange = $('#despeckle').onchange = $('#wholeObjects').onchange = () => S.depth && relabel();
+  $('#specks').onchange = $('#outline').onchange = $('#colour').onchange = $('#despeckle').onchange = $('#autoPick').onchange = $('#lift').onchange = $('#autoTol').onchange = $('#wholeObjects').onchange = () => S.depth && relabel();
 
   // histogram: drag cut handles, click bands to select layer
   const hist = $('#hist');

@@ -441,6 +441,71 @@ export function addTexture(fill, rgba, known, W, H, block = 24, seed = 1, CAP = 
   }
 }
 
+/**
+ * Automatic Pick-object loop. Splits the picture into colour regions by growing from seed
+ * points (the same running-average flood as the one-click picker), then treats every region
+ * between `minArea` and `maxArea` pixels as an object: its enclosed holes are filled and the
+ * whole thing moves onto the layer most of it is already on. With `lift`, objects sitting on
+ * the back layer (clouds, a moon) are moved one layer forward so they get their own sheet.
+ * Modifies `labels` in place. Returns the number of objects handled.
+ */
+export function autoPickObjects(col, labels, W, H, n, { tol = 60, minArea = 400, maxArea = Infinity, step = 6, lift = true } = {}) {
+  const N = W * H, t2 = tol * tol;
+  const region = new Int32Array(N).fill(-1), queue = new Int32Array(N);
+  const objects = [];
+  let rid = 0;
+  for (let sy = step >> 1; sy < H; sy += step) {
+    for (let sx = step >> 1; sx < W; sx += step) {
+      const s = sy * W + sx;
+      if (region[s] >= 0) continue;
+      let r = col[0][s], g = col[1][s], b = col[2][s], cnt = 1, head = 0, tail = 0;
+      queue[tail++] = s; region[s] = rid;
+      let x0 = sx, x1 = sx, y0 = sy, y1 = sy;
+      while (head < tail) {
+        const p = queue[head++], x = p % W, y = (p / W) | 0;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+        for (const q of nb) {
+          if (q < 0 || region[q] >= 0) continue;
+          const k = 1 / cnt;
+          const dr = col[0][q] - r * k, dg = col[1][q] - g * k, db = col[2][q] - b * k;
+          if (dr * dr + dg * dg + db * db > t2) continue;
+          region[q] = rid; queue[tail++] = q;
+          r += col[0][q]; g += col[1][q]; b += col[2][q]; cnt++;
+        }
+      }
+      if (tail >= minArea && tail <= maxArea) objects.push({ id: rid, x0, x1, y0, y1, pixels: queue.slice(0, tail) });
+      rid++;
+    }
+  }
+  const hist = new Int32Array(n);
+  for (const o of objects) {
+    // fill enclosed holes (crease lines, small details) inside the object's bounding box
+    const bw = o.x1 - o.x0 + 1, bh = o.y1 - o.y0 + 1, bn = bw * bh;
+    const inObj = new Uint8Array(bn), outside = new Uint8Array(bn), q2 = new Int32Array(bn);
+    for (const p of o.pixels) inObj[((p / W | 0) - o.y0) * bw + (p % W) - o.x0] = 1;
+    let h = 0, t = 0;
+    for (let i = 0; i < bn; i++) {
+      const x = i % bw, y = (i / bw) | 0;
+      if (!inObj[i] && (x === 0 || y === 0 || x === bw - 1 || y === bh - 1)) { outside[i] = 1; q2[t++] = i; }
+    }
+    while (h < t) {
+      const i = q2[h++], x = i % bw;
+      const nb = [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, i >= bw ? i - bw : -1, i < bn - bw ? i + bw : -1];
+      for (const j of nb) if (j >= 0 && !inObj[j] && !outside[j]) { outside[j] = 1; q2[t++] = j; }
+    }
+    const all = [];
+    for (let i = 0; i < bn; i++) if (!outside[i]) all.push((o.y0 + ((i / bw) | 0)) * W + o.x0 + (i % bw));
+    hist.fill(0);
+    for (const p of all) hist[labels[p]]++;
+    let L = 0;
+    for (let l = 1; l < n; l++) if (hist[l] > hist[L]) L = l;
+    if (lift && L === 0 && n > 1) L = 1;
+    for (const p of all) labels[p] = L;
+  }
+  return objects.length;
+}
+
 /** Approximate Euclidean distance (8-neighbour chamfer) from every pixel to the nearest mask pixel. */
 export function distanceFrom(mask, W, H) {
   const N = W * H, INF = 1e9, D = Math.SQRT2;
