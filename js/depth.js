@@ -10,9 +10,20 @@ let lib = null;
 let current = null;          // { pipe, label }
 let progressSink = null;
 
-function attempts() {
+// Only offer WebGPU when the browser can actually hand out an adapter. A failed WebGPU
+// start-up leaves the ONNX runtime unable to fall back to WASM in the same page, so it
+// must not be attempted on machines without a usable GPU.
+let gpuOk = null;
+async function hasGpu() {
+  if (gpuOk === null) {
+    try { gpuOk = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { gpuOk = false; }
+  }
+  return gpuOk;
+}
+
+async function attempts() {
   const list = [];
-  if (navigator.gpu) list.push({ device: 'webgpu', dtype: 'fp32', label: 'GPU (WebGPU)' });
+  if (await hasGpu()) list.push({ device: 'webgpu', dtype: 'fp32', label: 'GPU (WebGPU)' });
   list.push({ device: 'wasm', dtype: 'q8', label: 'CPU (WASM, 8-bit)' });
   list.push({ device: 'wasm', dtype: 'fp32', label: 'CPU (WASM)' });
   return list;
@@ -47,7 +58,7 @@ export async function estimateDepth(canvas, onProgress) {
   const url = await toBlobURL(canvas);
   try {
     let lastErr;
-    const list = current ? [null, ...attempts()] : attempts();
+    const list = current ? [null, ...(await attempts())] : await attempts();
     for (const a of list) {
       try {
         if (a) current = await loadPipe(a);

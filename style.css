@@ -136,6 +136,23 @@ body.dragging #drop:not(.hidden) .big { color: var(--accent); }
 #histWrap { height: 92px; border-top: 1px solid var(--line); background: var(--panel); padding: 6px 12px; }
 #hist { width: 100%; height: 100%; display: block; cursor: pointer; touch-action: none; }
 
+/* ── "Each layer" grid ── */
+#sheets {
+  position: absolute; inset: 0; overflow: auto; padding: 16px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; align-content: start;
+}
+.sheet {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 8px;
+  cursor: pointer; display: flex; flex-direction: column; gap: 8px;
+}
+.sheet:hover { border-color: #48505e; }
+.sheet.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.sheet .img { background: repeating-conic-gradient(#d9dce2 0 25%, #f4f5f7 0 50%) 0 0 / 16px 16px; border-radius: 4px; overflow: hidden; }
+.sheet canvas { display: block; width: 100%; height: auto; }
+.sheet .cap { display: flex; align-items: center; gap: 8px; }
+.sheet .cap .lname { font-size: 13px; }
+.sheet .cap button { padding: 3px 8px; font-size: 12px; }
+
 /* ── layer list ── */
 #layerList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 #layerList li.layer {

@@ -256,14 +256,14 @@ function updateCounts() {
 
 function invalidate() {
   S.layerCache = null;
-  if (S.view === '3d') schedule3D();
+  if (S.view === '3d' || S.view === 'sheets') schedule3D();
 }
 
 // ───────────────────────── rendering ─────────────────────────
 let liveCuts = false; // true while dragging a cut: the GPU thresholds depth directly
 
 function render() {
-  if (!S.depth || S.view === '3d') return;
+  if (!S.depth || S.view === '3d' || S.view === 'sheets') return;
   S.gl.render({
     mode: S.view,
     live: liveCuts,
@@ -343,6 +343,7 @@ function renderLayerList() {
 function selectLayer(i) {
   if (i < 0 || i >= S.n) return;
   S.active = i;
+  $$('#sheets .sheet').forEach((t) => t.classList.toggle('on', +t.dataset.i === i));
   renderLayerList();
   renderHist();
   render();
@@ -353,13 +354,15 @@ function setView(v) {
   S.view = v;
   $$('#viewTabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
   const has = !!S.source;
-  $('#view').classList.toggle('hidden', !has || v === '3d');
+  const built = v === '3d' || v === 'sheets';
+  $('#view').classList.toggle('hidden', !has || built);
   $('#preview3d').classList.toggle('hidden', !has || v !== '3d');
+  $('#sheets').classList.toggle('hidden', !has || v !== 'sheets');
   $('#isolateWrap').classList.toggle('hidden', v !== 'layers');
   $('#spacingWrap').classList.toggle('hidden', v !== '3d');
   $('#view').classList.toggle('paint', v === 'layers');
   $('#brushCursor').classList.add('hidden');
-  if (v === '3d') schedule3D(0); else render();
+  if (built) schedule3D(0); else render();
 }
 
 // ───────────────────────── export layers ─────────────────────────
@@ -497,7 +500,39 @@ function schedule3D(delay = 350) {
   t3d = setTimeout(build3D, delay);
 }
 
+/** "Each layer" view: every export layer on its own tile, back to front. */
+async function buildSheets() {
+  if (S.view !== 'sheets' || !S.depth) return;
+  const layers = await getLayers('Building layer previews…');
+  if (S.view !== 'sheets') return;
+  const grid = $('#sheets');
+  grid.innerHTML = '';
+  const cols = layerColors(S.n), total = S.W * S.H;
+  const ps = Math.min(1, 520 / Math.max(S.W, S.H));
+  layers.forEach((img, i) => {
+    const tile = document.createElement('div');
+    tile.className = 'sheet' + (i === S.active ? ' on' : '');
+    tile.dataset.i = i;
+    const c = document.createElement('canvas');
+    c.width = Math.round(S.W * ps); c.height = Math.round(S.H * ps);
+    c.getContext('2d').drawImage(canvasFromImageData(img), 0, 0, c.width, c.height);
+    const box = document.createElement('div');
+    box.className = 'img';
+    box.appendChild(c);
+    const cap = document.createElement('div');
+    cap.className = 'cap';
+    cap.innerHTML = `<span class="swatch" style="background:${css(cols[i])}"></span>
+      <span class="lname">${layerFileName(i)}<small>${((S.counts[i] / total) * 100).toFixed(1)}% of picture</small></span>
+      <button title="Download this layer as PNG">PNG</button>`;
+    cap.querySelector('button').onclick = (e) => { e.stopPropagation(); downloadLayer(i); };
+    tile.append(box, cap);
+    tile.onclick = () => selectLayer(i);
+    grid.appendChild(tile);
+  });
+}
+
 async function build3D() {
+  if (S.view === 'sheets') return buildSheets();
   if (S.view !== '3d' || !S.depth) return;
   const layers = await getLayers('Building 3D preview…');
   if (S.view !== '3d') return;
