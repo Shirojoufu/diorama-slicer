@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Diorama Slicer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Diorama Slicer</h1>
+    <span class="sub">Split a photo into depth layers for a shadow-box diorama</span>
+    <div class="spacer"></div>
+    <button id="openBtn" class="primary">Open photo…</button>
+    <input type="file" id="fileInput" accept="image/*" hidden>
+    <input type="file" id="depthInput" accept="image/*" hidden>
+  </header>
+
+  <main>
+    <!-- ───────────── Left: depth + layer settings ───────────── -->
+    <aside class="panel" id="left">
+      <section>
+        <h2>Depth</h2>
+        <p class="status" id="depthStatus">No photo loaded.</p>
+        <div class="row">
+          <button id="redoDepthBtn" disabled>Re-estimate</button>
+          <button id="loadDepthBtn" disabled title="Use a depth map you made elsewhere (white = near)">Load depth map…</button>
+        </div>
+        <label class="field">
+          <span>Working resolution</span>
+          <select id="procSize">
+            <option value="1024">1024 px (fast)</option>
+            <option value="2048" selected>2048 px</option>
+            <option value="3072">3072 px</option>
+            <option value="4096">4096 px (slow)</option>
+            <option value="0">Original size</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Smooth depth <output id="smoothOut"></output></span>
+          <input type="range" id="smooth" min="0" max="30" value="2">
+        </label>
+        <label class="field">
+          <span>Snap to edges <output id="snapOut"></output></span>
+          <input type="range" id="snap" min="0" max="40" value="8">
+        </label>
+        <label class="check"><input type="checkbox" id="invert"> Invert depth (near ↔ far)</label>
+      </section>
+
+      <section>
+        <h2>Layers</h2>
+        <label class="field">
+          <span>Number of layers <output id="countOut"></output></span>
+          <input type="range" id="count" min="2" max="10" value="4">
+        </label>
+        <button id="autoBtn" disabled>Auto-balance cut points</button>
+        <label class="field">
+          <span>Remove specks smaller than <output id="specksOut"></output></span>
+          <input type="range" id="specks" min="0" max="80" value="12">
+        </label>
+        <label class="field" title="Rounds off jagged edges so each layer is a clean shape that's easy to cut">
+          <span>Smooth outlines <output id="outlineOut"></output></span>
+          <input type="range" id="outline" min="0" max="30" value="4">
+        </label>
+        <label class="field" title="Checks pixels near each cut against the average colour of the layers on either side and moves them to the best match, so cuts follow colour edges and no halo is left around objects">
+          <span>Snap cuts to colours <output id="colourOut"></output></span>
+          <input type="range" id="colour" min="0" max="20" value="6">
+        </label>
+        <label class="field" title="Gaussian vote: each pixel goes to the layer that dominates its neighbourhood, which removes specks, blotches and ragged fringes">
+          <span>Despeckle <output id="despeckleOut"></output></span>
+          <input type="range" id="despeckle" min="0" max="20" value="3">
+        </label>
+        <label class="check" title="After cutting, re-scans the layers for large objects floating in front of the scene (not touching the bottom edge) and moves each onto one layer, so it isn't sliced into strips"><input type="checkbox" id="wholeObjects" checked> Keep floating objects whole</label>
+        <p class="hint">Drag the white handles on the depth histogram (below the image) to move where one layer ends and the next begins. Click a coloured band to select that layer.</p>
+      </section>
+
+      <section>
+        <h2>Brush</h2>
+        <div class="seg" id="brushMode">
+          <button data-mode="paint" class="on">Paint layer</button>
+          <button data-mode="restore">Restore auto</button>
+          <button data-mode="pick" title="Click an object to move all of it onto the selected layer">Pick object</button>
+        </div>
+        <label class="field hidden" id="pickWrap" title="How different a colour can be and still count as part of the object you click">
+          <span>Pick tolerance <output id="pickTolOut"></output></span>
+          <input type="range" id="pickTol" min="5" max="200" value="100">
+        </label>
+        <label class="field" id="brushSizeWrap">
+          <span>Brush size <output id="brushOut"></output></span>
+          <input type="range" id="brushSize" min="4" max="300" value="40">
+        </label>
+        <div class="row">
+          <button id="undoBtn" disabled>Undo</button>
+          <button id="clearEditsBtn" disabled>Clear all edits</button>
+        </div>
+        <p class="hint" id="pickStatus"></p>
+        <p class="hint">Select a layer on the right, then paint on the image to move pixels onto it — or use <b>Pick object</b> and click once to move a whole object. <kbd>[</kbd> <kbd>]</kbd> resize, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo, <kbd>1</kbd>–<kbd>9</kbd> pick layer.</p>
+      </section>
+    </aside>
+
+    <!-- ───────────── Centre: viewer ───────────── -->
+    <section id="stage">
+      <div class="toolbar">
+        <div class="seg" id="viewTabs">
+          <button data-view="layers" class="on">Layers</button>
+          <button data-view="original">Original</button>
+          <button data-view="depth">Depth</button>
+          <button data-view="3d">3D preview</button>
+        </div>
+        <label class="check" id="isolateWrap"><input type="checkbox" id="isolate"> Show selected layer only</label>
+        <label class="check hidden" id="spacingWrap">Spacing <input type="range" id="spacing" min="0" max="200" value="60"></label>
+      </div>
+
+      <div id="viewport">
+        <div id="drop">
+          <div>
+            <p class="big">Drop a photo here</p>
+            <p>or click <b>Open photo…</b>, or paste with <kbd>Ctrl</kbd>+<kbd>V</kbd></p>
+            <p class="hint">Photos with a clear foreground, middle and background work best.</p>
+          </div>
+        </div>
+        <canvas id="view" class="hidden"></canvas>
+        <div id="brushCursor" class="hidden"></div>
+        <div id="preview3d" class="hidden"><div id="scene"></div></div>
+        <div id="busy" class="hidden">
+          <div class="busybox">
+            <div class="msg">Working…</div>
+            <div class="bar"><i></i></div>
+            <div class="detail"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="histWrap"><canvas id="hist"></canvas></div>
+    </section>
+
+    <!-- ───────────── Right: layer list + export ───────────── -->
+    <aside class="panel" id="right">
+      <section>
+        <h2>Layers <span class="dim">(front on top)</span></h2>
+        <ul id="layerList"><li class="dim">—</li></ul>
+      </section>
+
+      <section>
+        <h2>Export</h2>
+        <label class="field">
+          <span>Made for</span>
+          <select id="preset">
+            <option value="card">Card or foam board stack</option>
+            <option value="perspex" selected>Clear perspex sheets (Diorama Viewer)</option>
+            <option value="custom" hidden>Custom</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Layer shape</span>
+          <select id="style">
+            <option value="cumulative">Solid — includes everything in front (no holes, easier to cut)</option>
+            <option value="exact" selected>Exact — only this layer's pixels</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="solidBack" checked> Back layer is the full picture</label>
+        <label class="check"><input type="checkbox" id="fillHidden" checked> Fill hidden areas with surrounding scenery</label>
+        <label class="field">
+          <span>Bleed (overlap) <output id="bleedOut"></output></span>
+          <input type="range" id="bleed" min="0" max="40" value="2">
+        </label>
+        <label class="field">
+          <span>White cutting border <output id="borderOut"></output></span>
+          <input type="range" id="border" min="0" max="60" value="0">
+        </label>
+        <label class="field">
+          <span>Soft edge <output id="featherOut"></output></span>
+          <input type="range" id="feather" min="0" max="20" value="0">
+        </label>
+        <label class="check"><input type="checkbox" id="cutLine"> Draw a cut line around each layer</label>
+        <div class="col">
+          <button id="zipBtn" class="primary" disabled>Download all layers (.zip)</button>
+          <button id="depthBtn" disabled>Download depth map</button>
+        </div>
+        <p class="hint">Every layer is exported at the same size so they line up. Print them all at the same scale, cut along the edges, and stack them back to front with foam-board spacers.</p>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

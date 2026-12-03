@@ -1,0 +1,90 @@
+// Monocular depth estimation in the browser with Depth Anything V2 (via Transformers.js).
+// The model (~25–100 MB) is downloaded once from the Hugging Face hub and cached by the browser.
+// Images are processed locally; nothing is uploaded.
+
+const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+const MODEL = 'onnx-community/depth-anything-v2-small';
+const MODEL_INPUT_MAX = 1024; // the model itself works at ~518 px; no need to send more
+
+let lib = null;
+let current = null;          // { pipe, label }
+let progressSink = null;
+
+function attempts() {
+  const list = [];
+  if (navigator.gpu) list.push({ device: 'webgpu', dtype: 'fp32', label: 'GPU (WebGPU)' });
+  list.push({ device: 'wasm', dtype: 'q8', label: 'CPU (WASM, 8-bit)' });
+  list.push({ device: 'wasm', dtype: 'fp32', label: 'CPU (WASM)' });
+  return list;
+}
+
+async function loadPipe(a) {
+  lib ??= await import(TRANSFORMERS_URL);
+  const pipe = await lib.pipeline('depth-estimation', MODEL, {
+    device: a.device,
+    dtype: a.dtype,
+    progress_callback: (e) => progressSink?.(e),
+  });
+  return { pipe, label: a.label };
+}
+
+function toBlobURL(canvas) {
+  const s = Math.min(1, MODEL_INPUT_MAX / Math.max(canvas.width, canvas.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(canvas.width * s);
+  c.height = Math.round(canvas.height * s);
+  c.getContext('2d').drawImage(canvas, 0, 0, c.width, c.height);
+  return new Promise((res) => c.toBlob((b) => res(URL.createObjectURL(b)), 'image/png'));
+}
+
+/**
+ * Estimate depth for a canvas.
+ * @returns {Promise<{data: Float32Array, w: number, h: number, label: string}>}
+ *          data normalised to 0..1 where 1 = nearest to the camera.
+ */
+export async function estimateDepth(canvas, onProgress) {
+  progressSink = onProgress;
+  const url = await toBlobURL(canvas);
+  try {
+    let lastErr;
+    const list = current ? [null, ...attempts()] : attempts();
+    for (const a of list) {
+      try {
+        if (a) current = await loadPipe(a);
+        onProgress?.({ status: 'running', label: current.label });
+        const out = await current.pipe(url);
+        return { ...readOutput(out), label: current.label };
+      } catch (err) {
+        console.warn('Depth attempt failed', a ?? current?.label, err);
+        lastErr = err;
+        current = null;
+      }
+    }
+    throw lastErr ?? new Error('Depth estimation failed');
+  } finally {
+    URL.revokeObjectURL(url);
+    progressSink = null;
+  }
+}
+
+function readOutput(out) {
+  if (Array.isArray(out)) out = out[0];
+  let data, w, h;
+  const t = out.predicted_depth;
+  if (t && t.dims && t.data) {
+    h = t.dims[t.dims.length - 2];
+    w = t.dims[t.dims.length - 1];
+    data = Float32Array.from(t.data);
+  } else {
+    const img = out.depth;
+    w = img.width; h = img.height;
+    data = new Float32Array(w * h);
+    const ch = img.channels ?? img.data.length / (w * h);
+    for (let i = 0; i < w * h; i++) data[i] = img.data[i * ch];
+  }
+  let lo = Infinity, hi = -Infinity;
+  for (const v of data) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  const span = hi - lo || 1;
+  for (let i = 0; i < data.length; i++) data[i] = (data[i] - lo) / span;
+  return { data, w, h };
+}

@@ -1,0 +1,488 @@
+// Pure image-processing helpers. All work on flat typed arrays (row-major, W×H).
+
+/** Bilinear resample of a single-channel float image. */
+export function resample(src, sw, sh, W, H) {
+  const out = new Float32Array(W * H);
+  if (sw === W && sh === H) { out.set(src); return out; }
+  const sx = sw / W, sy = sh / H;
+  for (let y = 0; y < H; y++) {
+    let fy = (y + 0.5) * sy - 0.5;
+    fy = fy < 0 ? 0 : fy > sh - 1 ? sh - 1 : fy;
+    const y0 = fy | 0, y1 = Math.min(y0 + 1, sh - 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      let fx = (x + 0.5) * sx - 0.5;
+      fx = fx < 0 ? 0 : fx > sw - 1 ? sw - 1 : fx;
+      const x0 = fx | 0, x1 = Math.min(x0 + 1, sw - 1), tx = fx - x0;
+      const a = src[y0 * sw + x0], b = src[y0 * sw + x1];
+      const c = src[y1 * sw + x0], d = src[y1 * sw + x1];
+      out[y * W + x] = (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
+    }
+  }
+  return out;
+}
+
+/** Nearest-neighbour resample (for label-like data). */
+export function resampleNearest(src, sw, sh, W, H, Ctor = src.constructor) {
+  const out = new Ctor(W * H);
+  for (let y = 0; y < H; y++) {
+    const yy = Math.min(sh - 1, Math.floor((y + 0.5) * sh / H)) * sw;
+    for (let x = 0; x < W; x++) {
+      out[y * W + x] = src[yy + Math.min(sw - 1, Math.floor((x + 0.5) * sw / W))];
+    }
+  }
+  return out;
+}
+
+/** Mean filter with a (2r+1)² window, edges handled by shrinking the window. */
+export function boxBlur(src, W, H, r) {
+  r = Math.round(r);
+  if (r < 1) return Float32Array.from(src);
+  const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
+  const P = new Float64Array(Math.max(W, H) + 1);
+  for (let y = 0; y < H; y++) {
+    const o = y * W;
+    P[0] = 0;
+    for (let x = 0; x < W; x++) P[x + 1] = P[x] + src[o + x];
+    for (let x = 0; x < W; x++) {
+      const a = x - r < 0 ? 0 : x - r, b = x + r + 1 > W ? W : x + r + 1;
+      tmp[o + x] = (P[b] - P[a]) / (b - a);
+    }
+  }
+  for (let x = 0; x < W; x++) {
+    P[0] = 0;
+    for (let y = 0; y < H; y++) P[y + 1] = P[y] + tmp[y * W + x];
+    for (let y = 0; y < H; y++) {
+      const a = y - r < 0 ? 0 : y - r, b = y + r + 1 > H ? H : y + r + 1;
+      out[y * W + x] = (P[b] - P[a]) / (b - a);
+    }
+  }
+  return out;
+}
+
+/**
+ * Guided filter (He et al.): smooths `p` while making its edges follow the edges of the
+ * guide image `I`. Used to snap the soft AI depth map to the photo's real outlines.
+ */
+export function guidedFilter(p, I, W, H, r, eps) {
+  const N = W * H;
+  const II = new Float32Array(N), Ip = new Float32Array(N);
+  for (let i = 0; i < N; i++) { II[i] = I[i] * I[i]; Ip[i] = I[i] * p[i]; }
+  const mI = boxBlur(I, W, H, r), mp = boxBlur(p, W, H, r);
+  const mII = boxBlur(II, W, H, r), mIp = boxBlur(Ip, W, H, r);
+  const a = II, b = Ip; // reuse buffers
+  for (let i = 0; i < N; i++) {
+    const varI = mII[i] - mI[i] * mI[i];
+    const cov = mIp[i] - mI[i] * mp[i];
+    a[i] = cov / (varI + eps);
+    b[i] = mp[i] - a[i] * mI[i];
+  }
+  const ma = boxBlur(a, W, H, r), mb = boxBlur(b, W, H, r);
+  const q = new Float32Array(N);
+  for (let i = 0; i < N; i++) q[i] = ma[i] * I[i] + mb[i];
+  return q;
+}
+
+/**
+ * Optimal 1-D k-means on a histogram (exact, by dynamic programming — no local minima)
+ * → n-1 cut points in 0..1, ascending. Cuts are placed in the middle of the gap between
+ * neighbouring clusters.
+ */
+export function kmeansCuts(hist, n) {
+  const B = hist.length;
+  let distinct = 0;
+  for (let b = 0; b < B; b++) if (hist[b]) distinct++;
+  if (distinct < n) return Array.from({ length: n - 1 }, (_, k) => (k + 1) / n);
+
+  // prefix sums of weight, weight·v, weight·v²
+  const W0 = new Float64Array(B + 1), W1 = new Float64Array(B + 1), W2 = new Float64Array(B + 1);
+  for (let b = 0; b < B; b++) {
+    const h = hist[b], v = b + 0.5;
+    W0[b + 1] = W0[b] + h; W1[b + 1] = W1[b] + h * v; W2[b + 1] = W2[b] + h * v * v;
+  }
+  const cost = (i, j) => { // SSE of bins i..j inclusive
+    const w = W0[j + 1] - W0[i];
+    if (!w) return 0;
+    const s = W1[j + 1] - W1[i];
+    return W2[j + 1] - W2[i] - (s * s) / w;
+  };
+  // dp[k][j]: best cost of splitting bins 0..j into k+1 clusters; arg[k][j]: start of the last one
+  const dp = Array.from({ length: n }, () => new Float64Array(B).fill(Infinity));
+  const arg = Array.from({ length: n }, () => new Int32Array(B));
+  for (let j = 0; j < B; j++) dp[0][j] = cost(0, j);
+  for (let k = 1; k < n; k++) {
+    for (let j = k; j < B; j++) {
+      let best = Infinity, bi = k;
+      for (let i = k; i <= j; i++) {
+        const c = dp[k - 1][i - 1] + cost(i, j);
+        if (c < best) { best = c; bi = i; }
+      }
+      dp[k][j] = best; arg[k][j] = bi;
+    }
+  }
+  const starts = new Array(n);
+  let j = B - 1;
+  for (let k = n - 1; k >= 1; k--) { starts[k] = arg[k][j]; j = starts[k] - 1; }
+
+  const cuts = [];
+  for (let k = 1; k < n; k++) {
+    let last = starts[k] - 1, first = starts[k];
+    while (last > 0 && !hist[last]) last--;
+    while (first < B - 1 && !hist[first]) first++;
+    cuts.push((last + 1 + first) / 2 / B);
+  }
+  return fixCuts(cuts);
+}
+
+/** Keep cut points strictly increasing and inside (0,1). */
+export function fixCuts(cuts, gap = 0.004) {
+  const out = cuts.slice();
+  for (let i = 0; i < out.length; i++) {
+    const lo = (i === 0 ? 0 : out[i - 1]) + gap;
+    const hi = 1 - gap * (out.length - i);
+    out[i] = Math.min(hi, Math.max(lo, out[i]));
+  }
+  return out;
+}
+
+/**
+ * Merge connected regions (4-connected, same label) smaller than `minArea` into the
+ * label they share the longest border with. Modifies `labels` in place.
+ */
+export function cleanupSpecks(labels, W, H, minArea) {
+  if (minArea <= 1) return;
+  const N = W * H;
+  const seen = new Uint8Array(N);
+  const queue = new Int32Array(N);
+  const counts = new Int32Array(256);
+  for (let s = 0; s < N; s++) {
+    if (seen[s]) continue;
+    const L = labels[s];
+    let head = 0, tail = 0;
+    queue[tail++] = s; seen[s] = 1;
+    while (head < tail) {
+      const p = queue[head++], x = p % W;
+      if (x > 0 && !seen[p - 1] && labels[p - 1] === L) { seen[p - 1] = 1; queue[tail++] = p - 1; }
+      if (x < W - 1 && !seen[p + 1] && labels[p + 1] === L) { seen[p + 1] = 1; queue[tail++] = p + 1; }
+      if (p >= W && !seen[p - W] && labels[p - W] === L) { seen[p - W] = 1; queue[tail++] = p - W; }
+      if (p < N - W && !seen[p + W] && labels[p + W] === L) { seen[p + W] = 1; queue[tail++] = p + W; }
+    }
+    if (tail >= minArea) continue;
+    counts.fill(0);
+    for (let i = 0; i < tail; i++) {
+      const p = queue[i], x = p % W;
+      if (x > 0 && labels[p - 1] !== L) counts[labels[p - 1]]++;
+      if (x < W - 1 && labels[p + 1] !== L) counts[labels[p + 1]]++;
+      if (p >= W && labels[p - W] !== L) counts[labels[p - W]]++;
+      if (p < N - W && labels[p + W] !== L) counts[labels[p + W]]++;
+    }
+    let best = -1, bc = 0;
+    for (let l = 0; l < 256; l++) if (counts[l] > bc) { bc = counts[l]; best = l; }
+    if (best >= 0) for (let i = 0; i < tail; i++) labels[queue[i]] = best;
+  }
+}
+
+/**
+ * Smooth layer outlines into clean, rounded cut-paper shapes. Layers are nested
+ * (everything at or in front of layer k), so each "≥ k" mask is blurred and re-thresholded,
+ * and the label becomes the number of masks a pixel is still inside. Modifies `labels`.
+ */
+export function smoothOutlines(labels, W, H, n, r) {
+  r = Math.round(r);
+  if (r < 1 || n < 2) return;
+  const N = W * H;
+  const count = new Uint8Array(N);
+  const m = new Float32Array(N);
+  for (let k = 1; k < n; k++) {
+    let any = false;
+    for (let p = 0; p < N; p++) { m[p] = labels[p] >= k ? 1 : 0; if (m[p]) any = true; }
+    if (!any) continue;
+    // two box passes ≈ a soft round kernel, so corners round off instead of going square
+    const b = boxBlur(boxBlur(m, W, H, Math.ceil(r / 2)), W, H, Math.ceil(r / 2));
+    for (let p = 0; p < N; p++) if (b[p] >= 0.5) count[p]++;
+  }
+  labels.set(count);
+}
+
+/**
+ * Second pass over the cut layers: find large connected objects that float in front of the
+ * scene (everything at or in front of layer k, not touching the bottom edge where the
+ * ground is) and that the first cut split across several layers. Each such object is moved
+ * onto a single layer — its median — so it can be cut out in one piece. Ground-connected
+ * regions (sea, land) keep their receding strips. Modifies `labels` in place.
+ */
+export function keepObjectsWhole(labels, W, H, n, minArea) {
+  const N = W * H;
+  const seen = new Uint8Array(N);
+  const queue = new Int32Array(N);
+  const hist = new Int32Array(n);
+  for (let k = 1; k < n; k++) {
+    seen.fill(0);
+    for (let s = 0; s < N; s++) {
+      if (seen[s] || labels[s] < k) continue;
+      let head = 0, tail = 0, bottom = false;
+      queue[tail++] = s; seen[s] = 1;
+      hist.fill(0);
+      while (head < tail) {
+        const p = queue[head++], x = p % W;
+        hist[labels[p]]++;
+        if (p >= N - W) bottom = true;
+        if (x > 0 && !seen[p - 1] && labels[p - 1] >= k) { seen[p - 1] = 1; queue[tail++] = p - 1; }
+        if (x < W - 1 && !seen[p + 1] && labels[p + 1] >= k) { seen[p + 1] = 1; queue[tail++] = p + 1; }
+        if (p >= W && !seen[p - W] && labels[p - W] >= k) { seen[p - W] = 1; queue[tail++] = p - W; }
+        if (p < N - W && !seen[p + W] && labels[p + W] >= k) { seen[p + W] = 1; queue[tail++] = p + W; }
+      }
+      if (bottom || tail < minArea) continue;
+      let used = 0;
+      for (let l = 0; l < n; l++) if (hist[l]) used++;
+      if (used < 2) continue;
+      let acc = 0, med = k;
+      for (let l = 0; l < n; l++) { acc += hist[l]; if (acc * 2 >= tail) { med = l; break; } }
+      for (let i = 0; i < tail; i++) labels[queue[i]] = med;
+    }
+  }
+}
+
+/**
+ * Colour check for thin slivers left along the cuts (e.g. a halo of sky around an object).
+ * A pixel counts as a sliver when no "core" of its own layer (pixels further than `band`
+ * from any boundary) is within reach — it's part of something thinner than about 2×band.
+ * Each sliver pixel moves to the nearby layer whose core average colour it matches best.
+ * Thick regions (sea strips, an object's body) are never touched, so real cuts stay put.
+ * Repeated `iters` times. Modifies `labels` in place.
+ */
+export function snapToColours(labels, rgba, W, H, n, band, iters = 3) {
+  band = Math.round(band);
+  if (band < 1 || n < 2) return;
+  const N = W * H;
+  const col = [0, 1, 2].map((c) => {
+    const a = new Float32Array(N);
+    for (let p = 0; p < N; p++) a[p] = rgba[p * 4 + c];
+    return boxBlur(a, W, H, 1); // ignore single-pixel grain
+  });
+  const R = band * 2;
+  const edge = new Uint8Array(N);
+  const core = new Float32Array(N), cr = new Float32Array(N), cg = new Float32Array(N), cb = new Float32Array(N);
+  const bestD = new Float32Array(N), bestL = new Uint8Array(N), ownCore = new Float32Array(N);
+  for (let it = 0; it < iters; it++) {
+    for (let p = 0; p < N; p++) {
+      const x = p % W, L = labels[p];
+      edge[p] = (x > 0 && labels[p - 1] !== L) || (x < W - 1 && labels[p + 1] !== L) ||
+        (p >= W && labels[p - W] !== L) || (p < N - W && labels[p + W] !== L) ? 1 : 0;
+    }
+    const dist = distanceFrom(edge, W, H);
+    bestD.fill(Infinity);
+    ownCore.fill(0);
+    for (let l = 0; l < n; l++) {
+      let any = false;
+      for (let p = 0; p < N; p++) {
+        const c = labels[p] === l && dist[p] > band ? 1 : 0;
+        core[p] = c; cr[p] = col[0][p] * c; cg[p] = col[1][p] * c; cb[p] = col[2][p] * c;
+        if (c) any = true;
+      }
+      if (!any) continue;
+      const mc = boxBlur(core, W, H, R), mr = boxBlur(cr, W, H, R), mg = boxBlur(cg, W, H, R), mb = boxBlur(cb, W, H, R);
+      for (let p = 0; p < N; p++) {
+        if (dist[p] > band) continue;           // only pixels near a cut
+        if (labels[p] === l) ownCore[p] = mc[p];
+        if (mc[p] < 0.02) continue;             // only layers that are really present nearby
+        const k = 1 / mc[p];
+        const dr = col[0][p] - mr[p] * k, dg = col[1][p] - mg[p] * k, db = col[2][p] - mb[p] * k;
+        const d = dr * dr + dg * dg + db * db;
+        if (d < bestD[p]) { bestD[p] = d; bestL[p] = l; }
+      }
+    }
+    let moved = 0;
+    for (let p = 0; p < N; p++) {
+      if (dist[p] <= band && ownCore[p] < 0.02 && bestD[p] < Infinity && bestL[p] !== labels[p]) { labels[p] = bestL[p]; moved++; }
+    }
+    if (!moved) break;
+  }
+}
+
+/**
+ * Despeckle by Gaussian vote: each layer's mask is Gaussian-blurred (three box passes ≈ a
+ * Gaussian of the given sigma) and every pixel goes to the layer with the strongest blurred
+ * value. Specks, blotches and ragged fringes narrower than about sigma are outvoted by the
+ * layer around them; solid regions are unchanged. Modifies `labels` in place.
+ */
+export function despeckle(labels, W, H, n, sigma) {
+  if (sigma < 0.5 || n < 2) return;
+  const N = W * H;
+  const r = Math.max(1, Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2));
+  const best = new Float32Array(N).fill(-1), out = new Uint8Array(N);
+  const m = new Float32Array(N);
+  for (let l = 0; l < n; l++) {
+    let any = false;
+    for (let p = 0; p < N; p++) { m[p] = labels[p] === l ? 1 : 0; if (m[p]) any = true; }
+    if (!any) continue;
+    const b = boxBlur(boxBlur(boxBlur(m, W, H, r), W, H, r), W, H, r);
+    for (let p = 0; p < N; p++) {
+      const v = b[p] + (labels[p] === l ? 1e-4 : 0); // ties keep the current layer
+      if (v > best[p]) { best[p] = v; out[p] = l; }
+    }
+  }
+  labels.set(out);
+}
+
+/**
+ * One-click object pick ("magic wand"): grows from `seed` through 4-connected pixels whose
+ * colour stays within `tol` of the region's running average colour, then fills enclosed
+ * holes (anything not reachable from the image border without crossing the region) smaller
+ * than `holeMax` px. `col` is three Float32Array colour channels.
+ * @returns {Uint8Array} mask
+ */
+export function pickObject(col, W, H, seed, tol, holeMax) {
+  const N = W * H, mask = new Uint8Array(N), queue = new Int32Array(N);
+  const t2 = tol * tol;
+  let r = col[0][seed], g = col[1][seed], b = col[2][seed], cnt = 1;
+  let head = 0, tail = 0;
+  queue[tail++] = seed; mask[seed] = 1;
+  while (head < tail) {
+    const p = queue[head++], x = p % W;
+    const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+    for (const q of nb) {
+      if (q < 0 || mask[q]) continue;
+      const k = 1 / cnt;
+      const dr = col[0][q] - r * k, dg = col[1][q] - g * k, db = col[2][q] - b * k;
+      if (dr * dr + dg * dg + db * db > t2) continue;
+      mask[q] = 1; queue[tail++] = q;
+      r += col[0][q]; g += col[1][q]; b += col[2][q]; cnt++;
+    }
+  }
+  // fill holes: flood the outside from the border; leftover small pockets are holes
+  const outside = new Uint8Array(N);
+  head = tail = 0;
+  for (let p = 0; p < N; p++) {
+    const x = p % W, y = (p / W) | 0;
+    if ((x === 0 || y === 0 || x === W - 1 || y === H - 1) && !mask[p]) { outside[p] = 1; queue[tail++] = p; }
+  }
+  while (head < tail) {
+    const p = queue[head++], x = p % W;
+    const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+    for (const q of nb) if (q >= 0 && !mask[q] && !outside[q]) { outside[q] = 1; queue[tail++] = q; }
+  }
+  const seen = new Uint8Array(N);
+  for (let s = 0; s < N; s++) {
+    if (mask[s] || outside[s] || seen[s]) continue;
+    head = tail = 0; queue[tail++] = s; seen[s] = 1;
+    while (head < tail) {
+      const p = queue[head++], x = p % W;
+      const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+      for (const q of nb) if (q >= 0 && !mask[q] && !outside[q] && !seen[q]) { seen[q] = 1; queue[tail++] = q; }
+    }
+    if (tail <= holeMax) for (let i = 0; i < tail; i++) mask[queue[i]] = 1;
+  }
+  return mask;
+}
+
+/** Approximate Euclidean distance (8-neighbour chamfer) from every pixel to the nearest mask pixel. */
+export function distanceFrom(mask, W, H) {
+  const N = W * H, INF = 1e9, D = Math.SQRT2;
+  const d = new Float32Array(N);
+  for (let i = 0; i < N; i++) d[i] = mask[i] ? 0 : INF;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const p = y * W + x; let v = d[p];
+      if (v === 0) continue;
+      if (x > 0) v = Math.min(v, d[p - 1] + 1);
+      if (y > 0) {
+        v = Math.min(v, d[p - W] + 1);
+        if (x > 0) v = Math.min(v, d[p - W - 1] + D);
+        if (x < W - 1) v = Math.min(v, d[p - W + 1] + D);
+      }
+      d[p] = v;
+    }
+  }
+  for (let y = H - 1; y >= 0; y--) {
+    for (let x = W - 1; x >= 0; x--) {
+      const p = y * W + x; let v = d[p];
+      if (v === 0) continue;
+      if (x < W - 1) v = Math.min(v, d[p + 1] + 1);
+      if (y < H - 1) {
+        v = Math.min(v, d[p + W] + 1);
+        if (x < W - 1) v = Math.min(v, d[p + W + 1] + D);
+        if (x > 0) v = Math.min(v, d[p + W - 1] + D);
+      }
+      d[p] = v;
+    }
+  }
+  return d;
+}
+
+/**
+ * Push-pull hole filling: every pixel where `known` is 0 gets a smooth colour diffused in
+ * from the nearby known pixels. Returns RGBA bytes (alpha 255).
+ */
+export function pushPullFill(rgba, known, W, H) {
+  const levels = [];
+  let w = W, h = H;
+  let col = new Float32Array(w * h * 3), wt = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    if (!known[p]) continue;
+    col[p * 3] = rgba[p * 4]; col[p * 3 + 1] = rgba[p * 4 + 1]; col[p * 3 + 2] = rgba[p * 4 + 2];
+    wt[p] = 1;
+  }
+  levels.push({ w, h, col, wt });
+
+  // push: build a pyramid of weighted averages
+  while (w > 1 || h > 1) {
+    const nw = Math.ceil(w / 2), nh = Math.ceil(h / 2);
+    const nc = new Float32Array(nw * nh * 3), nwt = new Float32Array(nw * nh);
+    for (let y = 0; y < nh; y++) {
+      for (let x = 0; x < nw; x++) {
+        let r = 0, g = 0, b = 0, ws = 0;
+        for (let dy = 0; dy < 2; dy++) {
+          const sy = 2 * y + dy; if (sy >= h) continue;
+          for (let dx = 0; dx < 2; dx++) {
+            const sx = 2 * x + dx; if (sx >= w) continue;
+            const q = sy * w + sx, a = wt[q];
+            if (a > 0) { r += col[q * 3] * a; g += col[q * 3 + 1] * a; b += col[q * 3 + 2] * a; ws += a; }
+          }
+        }
+        if (ws > 0) {
+          const o = y * nw + x;
+          nc[o * 3] = r / ws; nc[o * 3 + 1] = g / ws; nc[o * 3 + 2] = b / ws;
+          nwt[o] = ws > 1 ? 1 : ws;
+        }
+      }
+    }
+    w = nw; h = nh; col = nc; wt = nwt;
+    levels.push({ w, h, col, wt });
+  }
+  const top = levels[levels.length - 1];
+  if (top.wt[0] === 0) { top.col.fill(128); }
+  top.wt[0] = 1;
+
+  // pull: fill gaps from the coarser level, bilinearly upsampled
+  for (let l = levels.length - 2; l >= 0; l--) {
+    const L = levels[l], P = levels[l + 1];
+    for (let y = 0; y < L.h; y++) {
+      let fy = (y + 0.5) / 2 - 0.5;
+      fy = fy < 0 ? 0 : fy > P.h - 1 ? P.h - 1 : fy;
+      const y0 = fy | 0, y1 = Math.min(y0 + 1, P.h - 1), ty = fy - y0;
+      for (let x = 0; x < L.w; x++) {
+        const p = y * L.w + x, a = L.wt[p];
+        if (a >= 1) continue;
+        let fx = (x + 0.5) / 2 - 0.5;
+        fx = fx < 0 ? 0 : fx > P.w - 1 ? P.w - 1 : fx;
+        const x0 = fx | 0, x1 = Math.min(x0 + 1, P.w - 1), tx = fx - x0;
+        const i00 = (y0 * P.w + x0) * 3, i01 = (y0 * P.w + x1) * 3;
+        const i10 = (y1 * P.w + x0) * 3, i11 = (y1 * P.w + x1) * 3;
+        for (let c = 0; c < 3; c++) {
+          const top_ = P.col[i00 + c] + (P.col[i01 + c] - P.col[i00 + c]) * tx;
+          const bot = P.col[i10 + c] + (P.col[i11 + c] - P.col[i10 + c]) * tx;
+          const v = top_ + (bot - top_) * ty;
+          L.col[p * 3 + c] = L.col[p * 3 + c] * a + v * (1 - a);
+        }
+        L.wt[p] = 1;
+      }
+    }
+  }
+
+  const out = new Uint8ClampedArray(W * H * 4);
+  const c0 = levels[0].col;
+  for (let p = 0; p < W * H; p++) {
+    out[p * 4] = c0[p * 3]; out[p * 4 + 1] = c0[p * 3 + 1]; out[p * 4 + 2] = c0[p * 3 + 2]; out[p * 4 + 3] = 255;
+  }
+  return out;
+}

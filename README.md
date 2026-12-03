@@ -1,2 +1,55 @@
 # Image Slicer
-splits an image into component levels for a diorama effect
+
+Splits a photo into depth layers for a diorama / shadow-box effect. It runs entirely in the browser as a static site, so it works on GitHub Pages.
+
+## How it works
+
+1. **Depth estimation.** [Depth Anything V2](https://huggingface.co/onnx-community/depth-anything-v2-small) runs in the browser through [Transformers.js](https://huggingface.co/docs/transformers.js), using WebGPU when it's available and WASM otherwise. The model is downloaded once and then cached. Photos never leave your computer.
+2. **Depth clean-up.** Smoothing, followed by a guided filter that snaps depth edges to the photo's real outlines.
+3. **Cutting into layers.** The depth range is split at *N−1* cut points. They're placed automatically by exact 1-D k-means (dynamic programming, so it never gets stuck on a poor split), and you can drag them on the histogram. A **WebGL2 fragment shader** does the per-pixel cutting and overlay, so dragging a cut point updates the view instantly.
+4. **Cleaning up the cut.** These run automatically after each cut:
+   - **Snap cuts to colours:** thin slivers left along a cut, such as a halo of sky around an object, move to the neighbouring layer whose average colour they match.
+   - **Keep floating objects whole:** a second scan finds large objects that the first cut split across several layers and that don't touch the bottom edge, such as a whale in the sky, and moves each one onto a single layer. Ground that touches the bottom edge keeps its receding strips.
+   - **Despeckle:** a Gaussian vote removes specks and ragged fringes.
+   - **Smooth outlines:** rounds off pixel-stepped edges into clean shapes that are easy to cut.
+5. **Fixing mistakes by hand.**
+   - **Pick object:** click once and the whole object, grown out by colour with its holes filled, moves onto the selected layer.
+   - **Paint layer:** a brush for anything else.
+   - Both can be undone.
+6. **Export.** Every layer is a full-size transparent PNG, so they all line up. The **Made for** preset picks sensible settings:
+   - **Clear perspex sheets (Diorama Viewer)**, the default: each sheet carries only its own pixels, on top of a full back layer.
+   - **Card or foam board stack:** each layer includes everything in front of it, so there are no holes to cut out.
+
+   Other options: hidden areas filled with the surrounding scenery (push-pull inpainting), bleed/overlap, a white cutting border, a soft edge and a cut line. You get a ZIP whose `layers/` folder holds `01-back.png` … `NN-front.png`, ready to drop into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer), plus the depth map and build instructions.
+
+## Run locally
+
+ES modules don't load from `file://`, so serve the folder:
+
+```sh
+python -m http.server 8000
+# then open http://localhost:8000
+```
+
+## Deploy to GitHub Pages
+
+1. Push this repo to GitHub.
+2. Go to **Settings → Pages → Build and deployment**, set *Source: Deploy from a branch*, then choose *Branch: `main`* and folder `/ (root)`.
+3. The site is published at `https://<user>.github.io/<repo>/`.
+
+`.nojekyll` is included so Pages serves the files as they are.
+
+## Browser support
+
+You need WebGL2, which every current browser has. WebGPU makes depth estimation much faster (Chrome/Edge). Without it, the model runs on the CPU, which takes a few seconds.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `index.html`, `style.css` | UI |
+| `js/app.js` | App state, UI wiring, layer export, 3D preview |
+| `js/gl.js` | WebGL2 renderer (layer cutting/overlay shader) |
+| `js/depth.js` | Depth model loading and inference |
+| `js/imageops.js` | Blur, guided filter, k-means cuts, speck cleanup, distance transform, push-pull fill |
+| `js/zip.js` | Minimal ZIP writer |

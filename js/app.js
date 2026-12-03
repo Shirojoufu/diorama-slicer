@@ -1,0 +1,830 @@
+import {
+  resample, resampleNearest, boxBlur, guidedFilter, kmeansCuts, fixCuts,
+  cleanupSpecks, smoothOutlines, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
+} from './imageops.js';
+import { estimateDepth } from './depth.js';
+import { makeZip } from './zip.js';
+import { GLView } from './gl.js';
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const num = (id) => +$('#' + id).value;
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+// ───────────────────────── state ─────────────────────────
+const S = {
+  name: 'photo',
+  source: null,           // ImageBitmap of the original photo
+  W: 0, H: 0,
+  rgba: null,             // Uint8ClampedArray, working resolution
+  gray: null,             // Float32Array 0..1, guide for edge snapping
+  depthSrc: null,         // { data, w, h, label } as produced by the model / loaded map
+  depth: null,            // Float32Array 0..1 (1 = near), processed, working resolution
+  hist: new Uint32Array(256),
+  n: 4,
+  cuts: [],
+  base: null,             // Uint8Array labels from depth (after speck cleanup)
+  labels: null,           // base + brush overrides
+  overrides: null,        // Int8Array, -1 = no override
+  counts: [],
+  undo: [],
+  active: 0,
+  view: 'layers',
+  brushMode: 'paint',
+  layerCache: null,       // built export layers (ImageData[])
+  gl: null,
+};
+globalThis.slicer = S; // handy for debugging / automated tests
+
+// ───────────────────────── helpers ─────────────────────────
+function hslToRgb(h, s, l) {
+  const k = (n) => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [Math.round(f(0) * 255), Math.round(f(8) * 255), Math.round(f(4) * 255)];
+}
+const layerColors = (n) => Array.from({ length: n }, (_, i) =>
+  hslToRgb(n === 1 ? 220 : 220 - (i / (n - 1)) * 220, 0.75, 0.56));
+const css = ([r, g, b]) => `rgb(${r},${g},${b})`;
+const layerTag = (i) => (i === 0 ? 'back' : i === S.n - 1 ? 'front' : '');
+const pad = (i) => String(i).padStart(2, '0');
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function canvasFromImageData(img) {
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  c.getContext('2d').putImageData(img, 0, 0);
+  return c;
+}
+const toPng = (canvas) => new Promise((r) => canvas.toBlob(r, 'image/png'));
+
+// busy overlay
+const busy = {
+  show(msg, detail = '', frac = null) {
+    $('#busy').classList.remove('hidden');
+    $('#busy .msg').textContent = msg;
+    $('#busy .detail').textContent = detail;
+    const bar = $('#busy .bar');
+    bar.classList.toggle('indeterminate', frac == null);
+    bar.querySelector('i').style.width = frac == null ? '' : `${Math.round(frac * 100)}%`;
+  },
+  hide() { $('#busy').classList.add('hidden'); },
+};
+
+function setStatus(text, cls = '') {
+  const el = $('#depthStatus');
+  el.textContent = text;
+  el.className = 'status ' + cls;
+}
+
+// ───────────────────────── loading ─────────────────────────
+async function openFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  try {
+    busy.show('Opening photo…');
+    S.source = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch (e) {
+    busy.hide();
+    setStatus('Could not open that image: ' + e.message, 'warn');
+    return;
+  }
+  S.name = (file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo';
+  S.depthSrc = null;
+  S.overrides = null;
+  S.undo = [];
+  S.active = 0;
+  setupWorking();
+  $('#drop').classList.add('hidden');
+  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn').forEach((b) => (b.disabled = false));
+  setView(S.view === '3d' ? 'layers' : S.view);
+  await runDepth();
+}
+
+/** (Re)build the working-resolution buffers from the source photo. */
+function setupWorking() {
+  const src = S.source;
+  let limit = num('procSize') || Infinity;
+  limit = Math.min(limit, S.gl.maxSize);
+  const s = Math.min(1, limit / Math.max(src.width, src.height));
+  const W = Math.max(1, Math.round(src.width * s)), H = Math.max(1, Math.round(src.height * s));
+
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0, W, H);
+  S.workCanvas = c;
+  S.rgba = ctx.getImageData(0, 0, W, H).data;
+
+  const g = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) g[i] = (S.rgba[i * 4] * 0.299 + S.rgba[i * 4 + 1] * 0.587 + S.rgba[i * 4 + 2] * 0.114) / 255;
+  S.gray = g;
+
+  // carry brush edits over a resolution change
+  if (S.overrides && (S.W !== W || S.H !== H)) S.overrides = resampleNearest(S.overrides, S.W, S.H, W, H, Int8Array);
+  if (!S.overrides) S.overrides = new Int8Array(W * H).fill(-1);
+  if (S.W !== W || S.H !== H) S.undo = [];
+
+  S.W = W; S.H = H;
+  S.col = null; // colour channels for the object picker, built on first use
+  S.base = new Uint8Array(W * H);
+  S.labels = new Uint8Array(W * H);
+  S.gl.setSize(W, H);
+  S.gl.setImage(S.rgba);
+  S.gl.setOverrides(S.overrides);
+  if (S.depthSrc) prepareDepth();
+}
+
+async function runDepth() {
+  setStatus('Estimating depth…');
+  busy.show('Loading depth model…', 'First run downloads the model (cached afterwards).', null);
+  const files = new Map();
+  try {
+    const d = await estimateDepth(S.workCanvas, (e) => {
+      if (e.status === 'progress' && e.total) {
+        files.set(e.file, e);
+        let loaded = 0, total = 0;
+        for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+        busy.show('Downloading depth model…', `${(loaded / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`, loaded / total);
+      } else if (e.status === 'running') {
+        busy.show('Estimating depth…', `Running on ${e.label}`, null);
+      }
+    });
+    S.depthSrc = d;
+    setStatus(`Depth estimated with Depth Anything V2 on ${d.label}.`, 'ok');
+  } catch (err) {
+    console.error(err);
+    S.depthSrc = { data: new Float32Array([0]), w: 1, h: 1, label: 'none' };
+    setStatus('The depth model could not run here (' + (err.message || err) +
+      '). You can load a depth map, or paint the layers by hand with the brush.', 'warn');
+  }
+  await nextFrame();
+  busy.show('Slicing…');
+  await nextFrame();
+  prepareDepth();
+  autoCuts();
+  relabel();
+  busy.hide();
+}
+
+async function loadDepthMap(file) {
+  if (!file || !S.source) return;
+  const bmp = await createImageBitmap(file);
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0);
+  const px = ctx.getImageData(0, 0, c.width, c.height).data;
+  const data = new Float32Array(c.width * c.height);
+  for (let i = 0; i < data.length; i++) data[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
+  S.depthSrc = { data, w: c.width, h: c.height, label: 'file' };
+  setStatus(`Using depth map “${file.name}” (white = near).`, 'ok');
+  prepareDepth();
+  autoCuts();
+  relabel();
+}
+
+// ───────────────────────── depth → layers ─────────────────────────
+function prepareDepth() {
+  const { W, H, depthSrc } = S;
+  let d = resample(depthSrc.data, depthSrc.w, depthSrc.h, W, H);
+  if ($('#invert').checked) for (let i = 0; i < d.length; i++) d[i] = 1 - d[i];
+  const smooth = num('smooth');
+  if (smooth > 0) d = boxBlur(boxBlur(d, W, H, smooth), W, H, smooth);
+  const snap = num('snap');
+  if (snap > 0) d = guidedFilter(d, S.gray, W, H, snap, 1e-3);
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i++) {
+    const v = d[i] < 0 ? 0 : d[i] > 1 ? 1 : d[i];
+    d[i] = v;
+    hist[Math.min(255, (v * 256) | 0)]++;
+  }
+  S.depth = d;
+  S.hist = hist;
+  S.gl.setDepth(d);
+}
+
+function autoCuts() {
+  S.cuts = kmeansCuts(S.hist, S.n);
+}
+
+/** Compute labels from depth + cuts, clean specks, apply brush overrides. */
+function relabel() {
+  const { depth, cuts, W, H, base, labels, overrides } = S;
+  if (!depth) return;
+  const N = W * H;
+  for (let p = 0; p < N; p++) {
+    const d = depth[p];
+    let L = 0;
+    for (let c = 0; c < cuts.length; c++) if (d >= cuts[c]) L++;
+    base[p] = L;
+  }
+  const sp = num('specks');
+  cleanupSpecks(base, W, H, sp * sp);
+  snapToColours(base, S.rgba, W, H, S.n, num('colour'));
+  cleanupSpecks(base, W, H, sp * sp);
+  if ($('#wholeObjects').checked) keepObjectsWhole(base, W, H, S.n, Math.round(N * 0.005));
+  despeckle(base, W, H, S.n, num('despeckle'));
+  smoothOutlines(base, W, H, S.n, num('outline'));
+  cleanupSpecks(base, W, H, sp * sp); // smoothing can leave tiny slivers
+  applyOverrides();
+  S.gl.setLabels(labels);
+  updateCounts();
+  invalidate();
+  render();
+  renderHist();
+  renderLayerList();
+}
+
+function applyOverrides() {
+  const { base, labels, overrides } = S;
+  for (let p = 0; p < base.length; p++) labels[p] = overrides[p] >= 0 ? overrides[p] : base[p];
+}
+
+function updateCounts() {
+  const c = new Array(S.n).fill(0);
+  for (let p = 0; p < S.labels.length; p++) c[S.labels[p]]++;
+  S.counts = c;
+}
+
+function invalidate() {
+  S.layerCache = null;
+  if (S.view === '3d') schedule3D();
+}
+
+// ───────────────────────── rendering ─────────────────────────
+let liveCuts = false; // true while dragging a cut: the GPU thresholds depth directly
+
+function render() {
+  if (!S.depth || S.view === '3d') return;
+  S.gl.render({
+    mode: S.view,
+    live: liveCuts,
+    cuts: S.cuts,
+    colors: layerColors(S.n),
+    active: S.active,
+    isolate: $('#isolate').checked,
+  });
+}
+
+function renderHist() {
+  const c = $('#hist'), dpr = devicePixelRatio || 1;
+  const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  if (!S.depth) return;
+  const cols = layerColors(S.n);
+  const top = 16 * dpr, bh = h - top - 2 * dpr;
+  const edges = [0, ...S.cuts, 1];
+
+  for (let i = 0; i < S.n; i++) {
+    ctx.fillStyle = css(cols[i]);
+    ctx.globalAlpha = i === S.active ? 0.32 : 0.13;
+    ctx.fillRect(edges[i] * w, top, (edges[i + 1] - edges[i]) * w, bh);
+  }
+  ctx.globalAlpha = 1;
+
+  let max = 1;
+  for (const v of S.hist) max = Math.max(max, v);
+  const bw = w / 256;
+  for (let b = 0; b < 256; b++) {
+    if (!S.hist[b]) continue;
+    const v = (b + 0.5) / 256;
+    let L = 0; for (const cut of S.cuts) if (v >= cut) L++;
+    const hh = Math.sqrt(S.hist[b] / max) * bh;
+    ctx.fillStyle = css(cols[L]);
+    ctx.fillRect(b * bw, top + bh - hh, bw + 0.6, hh);
+  }
+
+  ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+  ctx.fillStyle = '#8b93a3';
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left'; ctx.fillText('← far', 2 * dpr, 1 * dpr);
+  ctx.textAlign = 'right'; ctx.fillText('near →', w - 2 * dpr, 1 * dpr);
+
+  for (const cut of S.cuts) {
+    const x = Math.round(cut * w) + 0.5;
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5 * dpr;
+    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, h); ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(x, top, 5 * dpr, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#000a'; ctx.lineWidth = 1 * dpr; ctx.stroke();
+  }
+}
+
+function renderLayerList() {
+  const ul = $('#layerList');
+  ul.innerHTML = '';
+  if (!S.depth) { ul.innerHTML = '<li class="dim">—</li>'; return; }
+  const cols = layerColors(S.n), total = S.W * S.H;
+  for (let i = S.n - 1; i >= 0; i--) {
+    const li = document.createElement('li');
+    li.className = 'layer' + (i === S.active ? ' on' : '');
+    const tag = layerTag(i);
+    li.innerHTML = `
+      <span class="swatch" style="background:${css(cols[i])}"></span>
+      <span class="lname">Layer ${i + 1}${tag ? ' · ' + tag : ''}
+        <small>${((S.counts[i] / total) * 100).toFixed(1)}% of picture</small></span>
+      <button title="Download this layer as PNG">PNG</button>`;
+    li.onclick = () => selectLayer(i);
+    li.querySelector('button').onclick = (e) => { e.stopPropagation(); downloadLayer(i); };
+    ul.appendChild(li);
+  }
+}
+
+function selectLayer(i) {
+  if (i < 0 || i >= S.n) return;
+  S.active = i;
+  renderLayerList();
+  renderHist();
+  render();
+}
+
+// ───────────────────────── views ─────────────────────────
+function setView(v) {
+  S.view = v;
+  $$('#viewTabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
+  const has = !!S.source;
+  $('#view').classList.toggle('hidden', !has || v === '3d');
+  $('#preview3d').classList.toggle('hidden', !has || v !== '3d');
+  $('#isolateWrap').classList.toggle('hidden', v !== 'layers');
+  $('#spacingWrap').classList.toggle('hidden', v !== '3d');
+  $('#view').classList.toggle('paint', v === 'layers');
+  $('#brushCursor').classList.add('hidden');
+  if (v === '3d') schedule3D(0); else render();
+}
+
+// ───────────────────────── export layers ─────────────────────────
+function exportOptions() {
+  return {
+    cumulative: $('#style').value === 'cumulative',
+    solidBack: $('#solidBack').checked,
+    fillHidden: $('#fillHidden').checked,
+    bleed: num('bleed'),
+    border: num('border'),
+    feather: num('feather'),
+    cutLine: $('#cutLine').checked,
+  };
+}
+
+/** Build one layer as a full-size RGBA image with transparency. Layer 0 = back. */
+function buildLayer(i, o = exportOptions()) {
+  const { W, H, labels, rgba } = S;
+  const N = W * H;
+  const region = new Uint8Array(N);
+  const whole = i === 0 && o.solidBack;
+  let own = 0, inRegion = 0;
+  for (let p = 0; p < N; p++) {
+    const L = labels[p];
+    if (L === i) own++;
+    if (whole || (o.cumulative ? L >= i : L === i)) { region[p] = 1; inRegion++; }
+  }
+  const out = new ImageData(W, H);
+  const px = out.data;
+  if (!inRegion) return out;
+
+  let fill = null;
+  if (o.fillHidden && own > 0 && own < N) {
+    const known = new Uint8Array(N);
+    for (let p = 0; p < N; p++) known[p] = labels[p] === i ? 1 : 0;
+    fill = pushPullFill(rgba, known, W, H);
+  }
+
+  const edge = o.bleed + o.border;
+  const needDist = inRegion < N && (edge > 0 || o.feather > 0 || o.cutLine);
+  const dist = needDist ? distanceFrom(region, W, H) : null;
+  const lineW = 2;
+
+  for (let p = 0; p < N; p++) {
+    const d = dist ? dist[p] : region[p] ? 0 : Infinity;
+    if (d > edge + o.feather) continue;
+    let r, g, b, a = 255;
+    if (d > o.bleed) {                       // white cutting border
+      r = g = b = 255;
+    } else if (fill && labels[p] !== i) {    // hidden / bleed area → filled scenery
+      r = fill[p * 4]; g = fill[p * 4 + 1]; b = fill[p * 4 + 2];
+    } else {
+      r = rgba[p * 4]; g = rgba[p * 4 + 1]; b = rgba[p * 4 + 2];
+    }
+    if (d > edge) a = Math.round(255 * (1 - (d - edge) / o.feather));
+    if (o.cutLine && dist) {
+      let onLine;
+      if (edge >= lineW) onLine = d > edge - lineW && d <= edge;
+      else {                                  // no margin: draw on the inner boundary
+        const x = p % W;
+        onLine = region[p] && ((x > 0 && !region[p - 1]) || (x < W - 1 && !region[p + 1]) ||
+          (p >= W && !region[p - W]) || (p < N - W && !region[p + W]));
+      }
+      if (onLine) { r = g = b = 30; a = 255; }
+    }
+    px[p * 4] = r; px[p * 4 + 1] = g; px[p * 4 + 2] = b; px[p * 4 + 3] = a;
+  }
+  return out;
+}
+
+async function getLayers(label = 'Building layers…') {
+  if (S.layerCache) return S.layerCache;
+  const o = exportOptions(), layers = [];
+  for (let i = 0; i < S.n; i++) {
+    busy.show(label, `Layer ${i + 1} of ${S.n}`, i / S.n);
+    await nextFrame();
+    layers.push(buildLayer(i, o));
+  }
+  busy.hide();
+  S.layerCache = layers;
+  return layers;
+}
+
+// short names that sort back → front, e.g. 01-back.png … 05-front.png (Diorama Viewer stacks by name)
+const layerFileName = (i) => `${pad(i + 1)}-${layerTag(i) || 'middle'}.png`;
+
+async function downloadLayer(i) {
+  const layers = await getLayers();
+  downloadBlob(await toPng(canvasFromImageData(layers[i])), `${S.name}-${layerFileName(i)}`);
+}
+
+function depthCanvas() {
+  const img = new ImageData(S.W, S.H);
+  for (let p = 0; p < S.depth.length; p++) {
+    const v = Math.round(S.depth[p] * 255);
+    img.data[p * 4] = img.data[p * 4 + 1] = img.data[p * 4 + 2] = v; img.data[p * 4 + 3] = 255;
+  }
+  return canvasFromImageData(img);
+}
+
+async function downloadZip() {
+  const layers = await getLayers();
+  const files = [];
+  for (let i = 0; i < layers.length; i++) {
+    busy.show('Encoding PNGs…', layerFileName(i), i / layers.length);
+    const blob = await toPng(canvasFromImageData(layers[i]));
+    files.push({ name: `layers/${layerFileName(i)}`, data: new Uint8Array(await blob.arrayBuffer()) });
+  }
+  busy.show('Packing ZIP…');
+  const depthBlob = await toPng(depthCanvas());
+  files.push({ name: `${S.name}_depth.png`, data: new Uint8Array(await depthBlob.arrayBuffer()) });
+  const notes = [
+    `Diorama layers for "${S.name}" — ${S.n} layers, ${S.W}×${S.H} px each.`,
+    '',
+    `The layers are in the "layers" folder: 01 is the BACK, ${pad(S.n)} is the FRONT.`,
+    'To preview them in 3D, select all the files in "layers" and drop them onto Diorama Viewer.',
+    '',
+    'How to build:',
+    '1. Print every layer at exactly the same size (same paper size and scaling) so they line up.',
+    '2. Cut each layer out along the edge of its picture (or along the cut line if you added one).',
+    '3. Glue each layer to card or foam board for stiffness.',
+    '4. Stack them back to front with 3–10 mm spacers (foam-board strips or foam pads) between layers.',
+    '   Bigger gaps for layers that are far apart in the scene give a stronger 3D effect.',
+    '5. Put the stack in a shadow-box frame and light it from the top or side.',
+  ].join('\r\n');
+  files.push({ name: 'HOW-TO-BUILD.txt', data: new TextEncoder().encode(notes) });
+  downloadBlob(makeZip(files), `${S.name}_diorama_layers.zip`);
+  busy.hide();
+}
+
+// ───────────────────────── 3D preview ─────────────────────────
+let t3d = 0;
+function schedule3D(delay = 350) {
+  clearTimeout(t3d);
+  t3d = setTimeout(build3D, delay);
+}
+
+async function build3D() {
+  if (S.view !== '3d' || !S.depth) return;
+  const layers = await getLayers('Building 3D preview…');
+  if (S.view !== '3d') return;
+  const scene = $('#scene');
+  scene.innerHTML = '';
+  const vp = $('#viewport').getBoundingClientRect();
+  const s = Math.min((vp.width * 0.72) / S.W, (vp.height * 0.72) / S.H);
+  scene.style.width = `${S.W * s}px`;
+  scene.style.height = `${S.H * s}px`;
+  const ps = Math.min(1, 1400 / Math.max(S.W, S.H));
+  for (const img of layers) {
+    const full = canvasFromImageData(img);
+    const c = document.createElement('canvas');
+    c.width = Math.round(S.W * ps); c.height = Math.round(S.H * ps);
+    c.getContext('2d').drawImage(full, 0, 0, c.width, c.height);
+    scene.appendChild(c);
+  }
+  position3D();
+}
+
+const rot = { x: -8, y: 18 };
+function position3D() {
+  const sp = num('spacing');
+  const cs = $$('#scene canvas');
+  cs.forEach((c, i) => { c.style.transform = `translateZ(${(i - (cs.length - 1) / 2) * sp}px)`; });
+  $('#scene').style.transform = `rotateX(${rot.x}deg) rotateY(${rot.y}deg)`;
+}
+
+// ───────────────────────── brush ─────────────────────────
+const brush = { down: false, last: null, dirty: null };
+
+function viewScale() {
+  const r = $('#view').getBoundingClientRect();
+  return { r, s: S.W / r.width };
+}
+
+function stamp(cx, cy, radius) {
+  const { W, H, overrides, labels, base } = S;
+  const value = S.brushMode === 'paint' ? S.active : -1;
+  const x0 = Math.max(0, Math.floor(cx - radius)), x1 = Math.min(W - 1, Math.ceil(cx + radius));
+  const y0 = Math.max(0, Math.floor(cy - radius)), y1 = Math.min(H - 1, Math.ceil(cy + radius));
+  const r2 = radius * radius;
+  for (let y = y0; y <= y1; y++) {
+    const dy = y - cy;
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - cx;
+      if (dx * dx + dy * dy > r2) continue;
+      const p = y * W + x;
+      overrides[p] = value;
+      labels[p] = value >= 0 ? value : base[p];
+    }
+  }
+}
+
+function paintTo(e) {
+  const { r, s } = viewScale();
+  const x = (e.clientX - r.left) * s, y = (e.clientY - r.top) * s;
+  const radius = (num('brushSize') / 2) * s;
+  const prev = brush.last ?? { x, y };
+  const dist = Math.hypot(x - prev.x, y - prev.y);
+  const steps = Math.max(1, Math.ceil(dist / Math.max(1, radius * 0.3)));
+  for (let k = 1; k <= steps; k++) stamp(prev.x + ((x - prev.x) * k) / steps, prev.y + ((y - prev.y) * k) / steps, radius);
+  brush.last = { x, y };
+  if (!brush.raf) brush.raf = requestAnimationFrame(() => {
+    brush.raf = 0;
+    S.gl.setLabels(S.labels);
+    render();
+  });
+}
+
+/** One click: select the object under the pointer by colour and move it onto the selected layer. */
+function pickAt(e) {
+  const { r, s } = viewScale();
+  const x = Math.floor((e.clientX - r.left) * s), y = Math.floor((e.clientY - r.top) * s);
+  if (x < 0 || y < 0 || x >= S.W || y >= S.H) return;
+  const N = S.W * S.H;
+  if (!S.col) {
+    S.col = [0, 1, 2].map((c) => {
+      const a = new Float32Array(N);
+      for (let p = 0; p < N; p++) a[p] = S.rgba[p * 4 + c];
+      return boxBlur(a, S.W, S.H, 1);
+    });
+  }
+  const mask = pickObject(S.col, S.W, S.H, y * S.W + x, num('pickTol'), Math.round(N * 0.02));
+  pushUndo();
+  let n = 0;
+  for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
+  afterEdit();
+  $('#pickStatus').textContent = `Moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}. Ctrl+Z to undo.`;
+}
+
+function moveCursor(e) {
+  const cur = $('#brushCursor');
+  if (S.view !== 'layers' || !S.depth || S.brushMode === 'pick') { cur.classList.add('hidden'); return; }
+  const vp = $('#viewport').getBoundingClientRect();
+  const size = num('brushSize');
+  cur.classList.remove('hidden');
+  cur.style.left = `${e.clientX - vp.left}px`;
+  cur.style.top = `${e.clientY - vp.top}px`;
+  cur.style.width = cur.style.height = `${size}px`;
+}
+
+function pushUndo() {
+  S.undo.push(S.overrides.slice());
+  if (S.undo.length > 25) S.undo.shift();
+  updateEditButtons();
+}
+
+function updateEditButtons() {
+  $('#undoBtn').disabled = !S.undo.length;
+  $('#clearEditsBtn').disabled = !S.overrides || !S.overrides.some((v) => v >= 0);
+}
+
+function afterEdit() {
+  S.gl.setOverrides(S.overrides);
+  applyOverrides();
+  S.gl.setLabels(S.labels);
+  updateCounts();
+  invalidate();
+  render();
+  renderLayerList();
+  updateEditButtons();
+}
+
+function undo() {
+  if (!S.undo.length) return;
+  S.overrides = S.undo.pop();
+  afterEdit();
+}
+
+// ───────────────────────── histogram dragging ─────────────────────────
+const hdrag = { idx: -1 };
+function histX(e) {
+  const r = $('#hist').getBoundingClientRect();
+  return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+}
+
+// ───────────────────────── wiring ─────────────────────────
+function bindOutputs() {
+  const fmt = {
+    outline: (v) => (+v ? v + ' px' : 'off'),
+    colour: (v) => (+v ? v + ' px' : 'off'),
+    despeckle: (v) => (+v ? v + ' px' : 'off'),
+    smooth: (v) => v + ' px', snap: (v) => (v > 0 ? v + ' px' : 'off'), count: (v) => v,
+    specks: (v) => (v > 0 ? `${v}×${v} px` : 'off'), brushSize: (v) => v + ' px', pickTol: (v) => v,
+    bleed: (v) => v + ' px', border: (v) => v + ' px', feather: (v) => v + ' px',
+  };
+  const outId = { pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
+  for (const [id, f] of Object.entries(fmt)) {
+    const upd = () => { $('#' + outId[id]).textContent = f($('#' + id).value); };
+    $('#' + id).addEventListener('input', upd);
+    upd();
+  }
+}
+
+function init() {
+  try {
+    S.gl = new GLView($('#view'));
+  } catch (e) {
+    $('#drop').innerHTML = `<div><p class="big">WebGL2 isn't available</p><p>${e.message}</p><p class="hint">Try a recent Chrome, Edge, Firefox or Safari.</p></div>`;
+    $('#openBtn').disabled = true;
+    return;
+  }
+  bindOutputs();
+
+  // open / drop / paste
+  $('#openBtn').onclick = () => $('#fileInput').click();
+  $('#fileInput').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
+  $('#loadDepthBtn').onclick = () => $('#depthInput').click();
+  $('#depthInput').onchange = (e) => { loadDepthMap(e.target.files[0]); e.target.value = ''; };
+  $('#redoDepthBtn').onclick = () => runDepth();
+  let dragDepth = 0;
+  addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
+  addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
+  addEventListener('dragover', (e) => e.preventDefault());
+  addEventListener('drop', (e) => {
+    e.preventDefault(); dragDepth = 0; document.body.classList.remove('dragging');
+    const f = [...e.dataTransfer.files].find((f) => f.type.startsWith('image/'));
+    if (f) openFile(f);
+  });
+  addEventListener('paste', (e) => {
+    const item = [...(e.clipboardData?.items ?? [])].find((i) => i.type.startsWith('image/'));
+    if (item) openFile(item.getAsFile());
+  });
+
+  // depth settings (applied on release — these are heavier)
+  $('#procSize').onchange = async () => {
+    if (!S.source) return;
+    busy.show('Resizing…'); await nextFrame();
+    setupWorking(); relabel(); busy.hide();
+  };
+  for (const id of ['smooth', 'snap']) {
+    $('#' + id).onchange = async () => {
+      if (!S.depth) return;
+      busy.show('Processing depth…'); await nextFrame();
+      prepareDepth(); relabel(); busy.hide();
+    };
+  }
+  $('#invert').onchange = () => {
+    if (!S.depth) return;
+    prepareDepth();
+    S.cuts = fixCuts(S.cuts.map((c) => 1 - c).reverse());
+    relabel();
+  };
+
+  // layers
+  $('#count').onchange = () => {
+    S.n = num('count');
+    for (let p = 0; p < (S.overrides?.length ?? 0); p++) if (S.overrides[p] >= S.n) S.overrides[p] = S.n - 1;
+    S.active = Math.min(S.active, S.n - 1);
+    if (!S.depth) return;
+    S.gl.setOverrides(S.overrides);
+    autoCuts(); relabel();
+  };
+  $('#autoBtn').onclick = () => { autoCuts(); relabel(); };
+  $('#specks').onchange = $('#outline').onchange = $('#colour').onchange = $('#despeckle').onchange = $('#wholeObjects').onchange = () => S.depth && relabel();
+
+  // histogram: drag cut handles, click bands to select layer
+  const hist = $('#hist');
+  hist.addEventListener('pointerdown', (e) => {
+    if (!S.depth) return;
+    const x = histX(e), w = hist.getBoundingClientRect().width;
+    let best = -1, bd = 10 / w;
+    S.cuts.forEach((c, i) => { const d = Math.abs(c - x); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0) {
+      hdrag.idx = best;
+      hist.setPointerCapture(e.pointerId);
+      liveCuts = true;
+      S.gl.setOverrides(S.overrides);
+    } else {
+      let L = 0; for (const c of S.cuts) if (x >= c) L++;
+      selectLayer(L);
+    }
+  });
+  hist.addEventListener('pointermove', (e) => {
+    if (hdrag.idx < 0) {
+      const x = histX(e), w = hist.getBoundingClientRect().width;
+      hist.style.cursor = S.cuts.some((c) => Math.abs(c - x) < 10 / w) ? 'ew-resize' : 'pointer';
+      return;
+    }
+    const i = hdrag.idx, cuts = S.cuts.slice();
+    const lo = (i > 0 ? cuts[i - 1] : 0) + 0.004, hi = (i < cuts.length - 1 ? cuts[i + 1] : 1) - 0.004;
+    cuts[i] = Math.min(hi, Math.max(lo, histX(e)));
+    S.cuts = cuts;
+    renderHist();
+    render(); // GPU does the cutting live
+  });
+  const endDrag = () => {
+    if (hdrag.idx < 0) return;
+    hdrag.idx = -1;
+    liveCuts = false;
+    relabel(); // CPU pass: speck cleanup + exact labels for export
+  };
+  hist.addEventListener('pointerup', endDrag);
+  hist.addEventListener('pointercancel', endDrag);
+  addEventListener('resize', () => { renderHist(); if (S.view === '3d') schedule3D(); });
+
+  // views
+  $$('#viewTabs button').forEach((b) => (b.onclick = () => S.source && setView(b.dataset.view)));
+  $('#isolate').onchange = render;
+
+  // brush
+  $$('#brushMode button').forEach((b) => (b.onclick = () => {
+    S.brushMode = b.dataset.mode;
+    $$('#brushMode button').forEach((x) => x.classList.toggle('on', x === b));
+    $('#view').classList.toggle('pick', S.brushMode === 'pick');
+    $('#pickWrap').classList.toggle('hidden', S.brushMode !== 'pick');
+    $('#brushSizeWrap').classList.toggle('hidden', S.brushMode === 'pick');
+  }));
+  const view = $('#view');
+  view.addEventListener('pointerdown', (e) => {
+    if (S.view !== 'layers' || !S.depth || e.button !== 0) return;
+    if (S.brushMode === 'pick') { pickAt(e); return; }
+    view.setPointerCapture(e.pointerId);
+    pushUndo();
+    brush.down = true; brush.last = null;
+    paintTo(e);
+  });
+  view.addEventListener('pointermove', (e) => { moveCursor(e); if (brush.down) paintTo(e); });
+  const endPaint = () => { if (!brush.down) return; brush.down = false; afterEdit(); };
+  view.addEventListener('pointerup', endPaint);
+  view.addEventListener('pointercancel', endPaint);
+  view.addEventListener('pointerleave', () => $('#brushCursor').classList.add('hidden'));
+  $('#undoBtn').onclick = undo;
+  $('#clearEditsBtn').onclick = () => { pushUndo(); S.overrides.fill(-1); afterEdit(); };
+
+  addEventListener('keydown', (e) => {
+    if (e.target.matches('input, select, textarea')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
+    const bs = $('#brushSize');
+    if (e.key === '[') { bs.value = Math.max(4, num('brushSize') * 0.8); bs.dispatchEvent(new Event('input')); }
+    if (e.key === ']') { bs.value = Math.min(300, num('brushSize') * 1.25); bs.dispatchEvent(new Event('input')); }
+    if (/^[1-9]$/.test(e.key) && S.depth) selectLayer(+e.key - 1);
+  });
+
+  // export
+  const PRESETS = {
+    card: { style: 'cumulative', solidBack: true, fillHidden: true, bleed: 4, border: 0, feather: 0, cutLine: false },
+    // each sheet carries only its own pixels, like the Paper Whale sample; clear perspex shows the layers behind
+    perspex: { style: 'exact', solidBack: true, fillHidden: true, bleed: 2, border: 0, feather: 0, cutLine: false },
+  };
+  $('#preset').onchange = () => {
+    const p = PRESETS[$('#preset').value];
+    if (!p) return;
+    for (const [id, v] of Object.entries(p)) {
+      const el = $('#' + id);
+      if (el.type === 'checkbox') el.checked = v; else el.value = v;
+      el.dispatchEvent(new Event('input'));
+    }
+    invalidate();
+  };
+  for (const id of ['style', 'solidBack', 'fillHidden', 'bleed', 'border', 'feather', 'cutLine']) {
+    $('#' + id).addEventListener('change', () => { $('#preset').value = 'custom'; invalidate(); });
+  }
+  $('#zipBtn').onclick = downloadZip;
+  $('#depthBtn').onclick = async () => downloadBlob(await toPng(depthCanvas()), `${S.name}_depth.png`);
+
+  // 3D
+  $('#spacing').addEventListener('input', position3D);
+  $('#preview3d').addEventListener('pointermove', (e) => {
+    const r = $('#preview3d').getBoundingClientRect();
+    rot.y = ((e.clientX - r.left) / r.width - 0.5) * 60;
+    rot.x = -((e.clientY - r.top) / r.height - 0.5) * 36;
+    position3D();
+  });
+
+  renderHist();
+}
+
+init();
