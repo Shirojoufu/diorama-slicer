@@ -1,6 +1,6 @@
 import {
   resample, resampleNearest, boxBlur, guidedFilter, kmeansCuts, fixCuts,
-  cleanupSpecks, smoothOutlines, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
+  cleanupSpecks, smoothOutlines, addTexture, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
 } from './imageops.js';
 import { estimateDepth } from './depth.js';
 import { makeZip } from './zip.js';
@@ -372,6 +372,7 @@ function exportOptions() {
     solidBack: $('#solidBack').checked,
     fillHidden: $('#fillHidden').checked,
     cleanEdge: num('cleanEdge'),
+    texture: $('#texture').checked,
     bleed: num('bleed'),
     border: num('border'),
     feather: num('feather'),
@@ -420,7 +421,26 @@ function buildLayer(i, o = exportOptions()) {
     for (let p = 0; p < N; p++) {
       if (own_[p] && fromOthers[p] > rim && (!behind || behind[p] > o.cleanEdge)) { known[p] = 1; core++; }
     }
+    // light objects (a moon, a lamp, bright stars) shouldn't bleed their colour into hidden
+    // areas: leave pixels much brighter than this layer's typical brightness out of the source
+    const texSource = core > 0 ? known.slice() : own_; // texture copier does its own feature filtering
+    if (core > 0) {
+      const lum = (p) => rgba[p * 4] * 0.299 + rgba[p * 4 + 1] * 0.587 + rgba[p * 4 + 2] * 0.114;
+      const h = new Uint32Array(256);
+      for (let p = 0; p < N; p++) if (known[p]) h[Math.min(255, lum(p) | 0)]++;
+      const pct = (f) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += h[v]; if (acc >= core * f) return v; } return 255; };
+      const p50 = pct(0.5), p75 = pct(0.75);
+      const limit = p50 + Math.max(40, 4 * (p75 - p50));
+      const light = new Uint8Array(N);
+      let nLight = 0;
+      for (let p = 0; p < N; p++) if (known[p] && lum(p) > limit) { light[p] = 1; nLight++; }
+      if (nLight && nLight < core * 0.25) {
+        const nearLight = distanceFrom(light, W, H);
+        for (let p = 0; p < N; p++) if (known[p] && nearLight[p] <= 3) { known[p] = 0; core--; }
+      }
+    }
     fill = pushPullFill(rgba, core > 0 ? known : own_, W, H);
+    if (o.texture) addTexture(fill, rgba, texSource, W, H, 24, i + 1);
   }
 
   const edge = o.bleed + o.border;
@@ -436,6 +456,15 @@ function buildLayer(i, o = exportOptions()) {
       r = g = b = 255;
     } else if (fill && (labels[p] !== i || (behind && behind[p] <= o.cleanEdge))) { // hidden, bleed or cleaned edge → filled scenery
       r = fill[p * 4]; g = fill[p * 4 + 1]; b = fill[p * 4 + 2];
+      // soft seam: across the outer 5 px of the cleaned band, blend from the fill back into
+      // the original (that part is far enough from the object to carry no outline)
+      if (labels[p] === i && behind) {
+        const t = (o.cleanEdge - behind[p]) / 5;
+        if (t < 1) {
+          const w = t < 0 ? 0 : t;
+          r = r * w + rgba[p * 4] * (1 - w); g = g * w + rgba[p * 4 + 1] * (1 - w); b = b * w + rgba[p * 4 + 2] * (1 - w);
+        }
+      }
     } else {
       r = rgba[p * 4]; g = rgba[p * 4 + 1]; b = rgba[p * 4 + 2];
     }
@@ -866,7 +895,7 @@ function init() {
     }
     invalidate();
   };
-  for (const id of ['style', 'solidBack', 'fillHidden', 'cleanEdge', 'bleed', 'border', 'feather', 'cutLine']) {
+  for (const id of ['style', 'solidBack', 'fillHidden', 'texture', 'cleanEdge', 'bleed', 'border', 'feather', 'cutLine']) {
     $('#' + id).addEventListener('change', () => { $('#preset').value = 'custom'; invalidate(); });
   }
   $('#zipBtn').onclick = downloadZip;

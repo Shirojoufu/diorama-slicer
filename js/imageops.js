@@ -375,6 +375,72 @@ export function pickObject(col, W, H, seed, tol, holeMax) {
   return mask;
 }
 
+/**
+ * Give a smooth fill real texture: copies fine detail (paper grain, specks, stars — the
+ * image minus its local average) from visible parts of the layer onto every filled pixel,
+ * in `block`-sized patches, each taken from a random place that is almost all visible.
+ * `fill` (RGBA bytes) is modified in place for pixels where `known` is 0.
+ */
+export function addTexture(fill, rgba, known, W, H, block = 24, seed = 1, CAP = 2.5) {
+  const N = W * H;
+  // detail is only trusted well inside the visible area
+  const fromHidden = distanceFrom(Uint8Array.from(known, (k) => 1 - k), W, H);
+  const valid = new Uint8Array(N);
+  let nValid = 0;
+  for (let p = 0; p < N; p++) if (fromHidden[p] > 4) { valid[p] = 1; nValid++; }
+  if (nValid < block * block * 4) return;
+  const strong = new Uint8Array(N);
+  const detail = [0, 1, 2].map((c) => {
+    const a = new Float32Array(N);
+    for (let p = 0; p < N; p++) a[p] = rgba[p * 4 + c];
+    const lo = boxBlur(a, W, H, 3);
+    let s2 = 0;
+    for (let p = 0; p < N; p++) { a[p] -= lo[p]; if (valid[p]) s2 += a[p] * a[p]; }
+    // cap at the typical grain level so occasional strong features (a moon edge, a bright
+    // star) aren't stamped around the fill — only the everyday texture is copied
+    const cap = CAP * Math.sqrt(s2 / nValid);
+    for (let p = 0; p < N; p++) {
+      if (Math.abs(a[p]) > cap) strong[p] = 1;
+      a[p] = a[p] > cap ? cap : a[p] < -cap ? -cap : a[p];
+    }
+    return a;
+  });
+  // don't copy from around strong features (stars, the moon's edge): their halo would turn
+  // into stray dots in the fill
+  const nearStrong = distanceFrom(strong, W, H);
+  for (let p = 0; p < N; p++) if (nearStrong[p] <= 4) valid[p] = 0;
+  let s = seed >>> 0 || 1;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  for (let by = 0; by < H; by += block) {
+    for (let bx = 0; bx < W; bx += block) {
+      // skip blocks with nothing to fill
+      let need = false;
+      for (let y = by; y < Math.min(H, by + block) && !need; y += 3) for (let x = bx; x < Math.min(W, bx + block); x += 3) if (!known[y * W + x]) { need = true; break; }
+      if (!need) continue;
+      let sx = -1, sy = -1;
+      for (let t = 0; t < 40; t++) {
+        const cx = Math.floor(rnd() * Math.max(1, W - block)), cy = Math.floor(rnd() * Math.max(1, H - block));
+        let ok = 0, all = 0;
+        for (let y = 0; y < block; y += 4) for (let x = 0; x < block; x += 4) { all++; if (valid[(cy + y) * W + cx + x]) ok++; }
+        if (ok >= all * 0.95) { sx = cx; sy = cy; break; }
+      }
+      if (sx < 0) continue;
+      for (let y = 0; y < block && by + y < H; y++) {
+        for (let x = 0; x < block && bx + x < W; x++) {
+          const p = (by + y) * W + bx + x;
+          if (known[p]) continue;
+          const q = (sy + y) * W + sx + x;
+          if (!valid[q]) continue;
+          for (let c = 0; c < 3; c++) {
+            const v = fill[p * 4 + c] + detail[c][q];
+            fill[p * 4 + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Approximate Euclidean distance (8-neighbour chamfer) from every pixel to the nearest mask pixel. */
 export function distanceFrom(mask, W, H) {
   const N = W * H, INF = 1e9, D = Math.SQRT2;
