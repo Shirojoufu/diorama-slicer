@@ -87,6 +87,13 @@
           <button data-mode="restore">Restore auto</button>
           <button data-mode="pick" title="Click an object to move all of it onto the selected layer">Pick object</button>
         </div>
+        <label class="field hidden" id="pickByWrap" title="Colour: grows by similar colour (best for flat, evenly coloured shapes). AI outline: Segment Anything finds the whole object by shape (best for shaded or patterned objects); downloads ~40 MB once.">
+          <span>Pick by</span>
+          <select id="pickBy">
+            <option value="colour" selected>Colour</option>
+            <option value="ai">AI outline (Segment Anything)</option>
+          </select>
+        </label>
         <label class="field hidden" id="pickWrap" title="How different a colour can be and still count as part of the object you click">
           <span>Pick tolerance <output id="pickTolOut"></output></span>
           <input type="range" id="pickTol" min="5" max="200" value="100">

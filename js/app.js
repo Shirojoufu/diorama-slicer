@@ -5,6 +5,7 @@ import {
 import { estimateDepth } from './depth.js';
 import { makeZip } from './zip.js';
 import { GLView } from './gl.js';
+import { outlinesAt, resetSegment } from './segment.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -134,6 +135,9 @@ function setupWorking() {
 
   S.W = W; S.H = H;
   S.col = null; // colour channels for the object picker, built on first use
+  resetSegment();
+  S.imageKey = (S.imageKey ?? 0) + 1;
+  aiPick.masks = null;
   S.base = new Uint8Array(W * H);
   S.labels = new Uint8Array(W * H);
   S.gl.setSize(W, H);
@@ -677,6 +681,7 @@ function pickAt(e) {
   const { r, s } = viewScale();
   const x = Math.floor((e.clientX - r.left) * s), y = Math.floor((e.clientY - r.top) * s);
   if (x < 0 || y < 0 || x >= S.W || y >= S.H) return;
+  if ($('#pickBy').value === 'ai') { aiPickAt(x, y, 6 * s); return; }
   const N = S.W * S.H;
   const mask = pickObject(colourChannels(), S.W, S.H, y * S.W + x, num('pickTol'), Math.round(N * 0.02));
   pushUndo();
@@ -684,6 +689,51 @@ function pickAt(e) {
   for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
   afterEdit();
   $('#pickStatus').textContent = `Moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}. Ctrl+Z to undo.`;
+}
+
+/** AI pick: Segment Anything outlines, largest first; clicking the same spot again steps to the next smaller one. */
+const aiPick = { x: -1e9, y: -1e9, idx: 0, masks: null, busy: false };
+async function aiPickAt(x, y, near) {
+  if (aiPick.busy) return;
+  const N = S.W * S.H;
+  const again = aiPick.masks && aiPick.masks.length > 1 && Math.hypot(x - aiPick.x, y - aiPick.y) <= near;
+  if (again) {
+    undo();
+    aiPick.idx = (aiPick.idx + 1) % aiPick.masks.length;
+  } else {
+    aiPick.busy = true;
+    const files = new Map();
+    busy.show('Loading Segment Anything…', 'First use downloads the model (cached afterwards).', null);
+    try {
+      const res = await outlinesAt(S.rgba, S.W, S.H, S.imageKey, x, y, (e) => {
+        if (e.status === 'progress' && e.total) {
+          files.set(e.file, e);
+          let loaded = 0, total = 0;
+          for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+          busy.show('Downloading Segment Anything…', `${(loaded / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`, loaded / total);
+        } else if (e.status === 'analysing') {
+          busy.show('Analysing the picture for outlines…', 'Only needed once per picture.', null);
+        }
+      });
+      Object.assign(aiPick, { x, y, idx: 0, masks: res.masks });
+    } catch (err) {
+      console.error(err);
+      $('#pickStatus').textContent = 'AI outline is not available here (' + (err.message || err) + '). Pick by colour still works.';
+      return;
+    } finally {
+      busy.hide();
+      aiPick.busy = false;
+    }
+    if (!aiPick.masks.length) { $('#pickStatus').textContent = 'No outline found there.'; return; }
+  }
+  const mask = aiPick.masks[aiPick.idx];
+  pushUndo();
+  let n = 0;
+  for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
+  afterEdit();
+  const k = aiPick.masks.length;
+  $('#pickStatus').textContent = `AI outline ${aiPick.idx + 1} of ${k}: moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}.` +
+    (k > 1 ? ' Click the same spot again for a ' + (aiPick.idx + 1 < k ? 'smaller' : 'larger') + ' outline.' : '') + ' Ctrl+Z to undo.';
 }
 
 function moveCursor(e) {
@@ -861,7 +911,8 @@ function init() {
     S.brushMode = b.dataset.mode;
     $$('#brushMode button').forEach((x) => x.classList.toggle('on', x === b));
     $('#view').classList.toggle('pick', S.brushMode === 'pick');
-    $('#pickWrap').classList.toggle('hidden', S.brushMode !== 'pick');
+    $('#pickByWrap').classList.toggle('hidden', S.brushMode !== 'pick');
+    $('#pickWrap').classList.toggle('hidden', S.brushMode !== 'pick' || $('#pickBy').value === 'ai');
     $('#brushSizeWrap').classList.toggle('hidden', S.brushMode === 'pick');
   }));
   const view = $('#view');
@@ -878,6 +929,7 @@ function init() {
   view.addEventListener('pointerup', endPaint);
   view.addEventListener('pointercancel', endPaint);
   view.addEventListener('pointerleave', () => $('#brushCursor').classList.add('hidden'));
+  $('#pickBy').onchange = () => { $('#pickWrap').classList.toggle('hidden', $('#pickBy').value === 'ai'); aiPick.masks = null; };
   $('#undoBtn').onclick = undo;
   $('#clearEditsBtn').onclick = () => { pushUndo(); S.overrides.fill(-1); afterEdit(); };
 

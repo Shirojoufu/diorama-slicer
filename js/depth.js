@@ -14,7 +14,7 @@ let progressSink = null;
 // start-up leaves the ONNX runtime unable to fall back to WASM in the same page, so it
 // must not be attempted on machines without a usable GPU.
 let gpuOk = null;
-async function hasGpu() {
+export async function hasGpu() {
   if (gpuOk === null) {
     try { gpuOk = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { gpuOk = false; }
   }
