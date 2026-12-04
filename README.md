@@ -29,8 +29,10 @@ Splits a photo into depth layers for a diorama / shadow-box effect. It runs enti
    Other options: hidden areas filled with the surrounding scenery (push-pull inpainting, with the picture's own texture copied in and light outlines around objects cleaned away), layers extended a little way behind the objects in front of them so no gap shows from an angle, bleed/overlap, a white cutting border, a soft edge and a cut line. You get a ZIP whose `layers/` folder holds `01-back.png` … `NN-front.png` (named after your sheets if you name them), plus the depth map and build instructions.
 7. **Taking it further.**
    - **Open in Diorama Viewer** sends the sheets straight into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer) in a new tab, no ZIP needed.
-   - **Printable PDF:** one page per sheet at a real size (A5 to A3, Letter, 5×7 or 8×10 in), all at the same scale, with corner marks for lining them up.
-   - **Cutting files (SVG):** the outline of every sheet in millimetres, lining up with the PDF, for a Cricut, Silhouette or laser cutter.
+   - **Print Then Cut images (Cricut / Silhouette):** one PNG per sheet sized for the 6.75 × 9.25 in Print Then Cut area at 300 dpi, each with a thin frame so every sheet is the same size; the machine prints its own registration marks and cuts.
+   - **Printable PDF:** one page per sheet at a real size (A5 to A3, Letter, 5×7 or 8×10 in), all at the same scale, with corner marks, for cutting by hand.
+   - **Cut lines (SVG):** the outline of every sheet in millimetres, lining up with the PDF, for laser cutters that can align to the print.
+   - **Loose pieces warning:** for card builds, pieces that don't reach the picture's edge (and would come loose once cut) are flagged, with a one-click fix.
    - **Save project:** one `.diorama` file holds the picture, depth, every pick and touch-up, sheet names and settings; open it later to carry on.
 
 The app has a **Simple** mode (the essentials) and an **Advanced** mode (every setting), zoom and pan (scroll wheel, middle- or Space-drag, pinch), a phone and tablet layout, and a **Try an example** button.

@@ -4,11 +4,11 @@ import {
 } from './imageops.js';
 import { estimateDepth, preloadDepth } from './depth.js';
 import { askModels } from './consent.js';
-import { makeZip, readZip } from './zip.js';
+import { makeZip, readZip, crc32 } from './zip.js';
 import { GLView } from './gl.js';
 import { Zoom } from './zoom.js';
 import { History } from './undo.js';
-import { layout, traceOutlines, sheetSvg, makePdf } from './print.js';
+import { layout, traceOutlines, sheetSvg, makePdf, printThenCutSize, pngWithDpi, PRINT_THEN_CUT } from './print.js';
 import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
 const $ = (s) => document.querySelector(s);
@@ -95,7 +95,7 @@ function setStatus(text, cls = '') {
 
 /** Buttons that need a picture: turned on once one is open (photo, example or project). */
 function enablePictureButtons() {
-  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => (b.disabled = false));
+  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #ptcBtn, #viewerBtn').forEach((b) => (b.disabled = false));
 }
 
 // ───────────────────────── loading ─────────────────────────
@@ -786,6 +786,57 @@ async function downloadPdf() {
   setStatus(`PDF ready: ${layers.length} pages at ${size.toUpperCase()}, ${Math.round(L.w)} x ${Math.round(L.h)} mm per sheet. Print at 100% ("actual size"), not "fit to page".`, 'ok');
 }
 
+/**
+ * Images for a cutting machine's Print Then Cut: one PNG per sheet, sized for Cricut's
+ * 6.75 × 9.25 in area at 300 dpi, each with a thin frame of the picture's own edge so every
+ * sheet has exactly the same outline and they stack square. The machine prints its own
+ * registration marks and cuts around the opaque part, see-through holes included.
+ */
+async function downloadPrintThenCut() {
+  const layers = await getLayers(), sz = printThenCutSize(S.W, S.H), files = [];
+  const frame = Math.round(PRINT_THEN_CUT.frameMm / 25.4 * PRINT_THEN_CUT.dpi);
+  for (let i = 0; i < layers.length; i++) {
+    busy.show('Making Print Then Cut images…', `Sheet ${i + 1} of ${layers.length}`, i / layers.length);
+    await nextFrame();
+    const c = document.createElement('canvas');
+    c.width = sz.pxW; c.height = sz.pxH;
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(canvasFromImageData(layers[i]), 0, 0, sz.pxW, sz.pxH);
+    // the frame: the picture's own edge, on every sheet
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, sz.pxW, sz.pxH);
+    ctx.rect(frame, frame, sz.pxW - 2 * frame, sz.pxH - 2 * frame);
+    ctx.clip('evenodd');
+    ctx.drawImage(S.workCanvas, 0, 0, sz.pxW, sz.pxH);
+    ctx.restore();
+    const png = new Uint8Array(await (await toPng(c)).arrayBuffer());
+    files.push({ name: `print-then-cut/${layerFileName(i)}`, data: pngWithDpi(png, PRINT_THEN_CUT.dpi, crc32) });
+  }
+  const w = sz.inW.toFixed(2), h = sz.inH.toFixed(2), wmm = (sz.inW * 25.4).toFixed(1), hmm = (sz.inH * 25.4).toFixed(1);
+  const notes = [
+    `Print Then Cut images for "${S.name}": ${layers.length} sheets, each ${w} x ${h} in (${wmm} x ${hmm} mm) at ${PRINT_THEN_CUT.dpi} dpi.`,
+    '01 is the BACK sheet. Every sheet has the same frame around its edge, so they are all exactly the same size and stack square.',
+    '',
+    'CRICUT DESIGN SPACE',
+    '1. Upload each PNG and choose the Print Then Cut image option (keep the see-through background).',
+    `2. Unlock the size and set EVERY sheet to exactly ${w} in wide by ${h} in tall. Same size for all, or they won't line up.`,
+    '3. Make It: print on card or sticker paper (bleed on is fine), then let the machine read its marks and cut.',
+    '',
+    'SILHOUETTE STUDIO',
+    `1. Open each PNG: it should come in at ${w} x ${h} in (the files say ${PRINT_THEN_CUT.dpi} dpi). If not, set that size.`,
+    '2. Turn registration marks on (Page Setup), trace the image including its inner edges so see-through parts are cut out too, print, then cut.',
+    '',
+    'Menu names differ between versions; these are the usual steps.',
+    'Then stack the sheets in number order with foam pads or spacers between them.',
+  ].join('\r\n');
+  files.push({ name: 'print-then-cut/README.txt', data: new TextEncoder().encode(notes) });
+  downloadBlob(makeZip(files), `${S.name}_print_then_cut.zip`);
+  busy.hide();
+  setStatus(`Print Then Cut images ready: set every sheet to ${w} x ${h} in in Design Space or Silhouette Studio (see README.txt in the ZIP).`, 'ok');
+}
+
 /** SVG cut lines for each sheet, in mm, lining up with the PDF pages. */
 async function downloadCutFiles() {
   const layers = await getLayers(), size = $('#printSize').value, L = layout(size, S.W, S.H), files = [];
@@ -799,8 +850,11 @@ async function downloadCutFiles() {
     `Cut lines for "${S.name}": one SVG per sheet, ${size.toUpperCase()} page, ${Math.round(L.w)} x ${Math.round(L.h)} mm picture.`,
     '',
     'The red line is the cut. The black corner marks match the printable PDF made at the same print size,',
-    'so you can print the PDF, then load the matching SVG into Cricut Design Space, Silhouette Studio or a',
-    'laser cutter and cut along the picture. Import at 100% scale (the files are in millimetres).',
+    'so you can print the PDF, then cut it on a laser cutter that can line up the print (camera or jig).',
+    'Import at 100% scale (the files are in millimetres).',
+    '',
+    'Using a Cricut or Silhouette? Use "Print Then Cut images" in the app instead: those machines can only',
+    'line up with registration marks they print themselves, so this PDF + SVG pair would cut a few mm off.',
     '',
     '01 is the back sheet. Stack in number order with spacers between the sheets.',
   ].join('\r\n');
@@ -1642,6 +1696,7 @@ function init() {
   $('#pdfBtn').onclick = downloadPdf;
   $('#viewerBtn').onclick = openInViewer;
   $('#cutBtn').onclick = downloadCutFiles;
+  $('#ptcBtn').onclick = downloadPrintThenCut;
   $$('[data-example]').forEach((b) => (b.onclick = async () => {
     const name = b.dataset.example;
     busy.show('Loading the example…');

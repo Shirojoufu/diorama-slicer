@@ -186,3 +186,31 @@ export function makePdf(pages, L, docTitle) {
   put(`trailer\n<< /Size ${count} /Root 1 0 R /Info 4 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
   return new Blob(chunks, { type: 'application/pdf' });
 }
+
+// ───────────────────────── Print Then Cut (Cricut / Silhouette) ─────────────────────────
+// Cutting machines align their cuts with registration marks they print themselves, so they
+// need plain images, not our PDF. Cricut's Print Then Cut area is 6.75 × 9.25 in.
+export const PRINT_THEN_CUT = { w: 6.75, h: 9.25, dpi: 300, frameMm: 5 };
+
+/** Size (px and inches) of the Print Then Cut image for a W×H picture, as large as fits. */
+export function printThenCutSize(W, H) {
+  let { w, h } = PRINT_THEN_CUT;
+  if (W > H) [w, h] = [h, w];
+  const k = Math.min(w / W, h / H); // inches per picture pixel
+  const inW = W * k, inH = H * k;
+  return { inW, inH, pxW: Math.round(inW * PRINT_THEN_CUT.dpi), pxH: Math.round(inH * PRINT_THEN_CUT.dpi) };
+}
+
+/** Add a pHYs chunk so programs that read it (Silhouette Studio, image editors) import at the right size. */
+export function pngWithDpi(png, dpi, crc32) {
+  const ppm = Math.round(dpi / 0.0254);
+  const chunk = new Uint8Array(21), v = new DataView(chunk.buffer);
+  v.setUint32(0, 9);
+  chunk.set([0x70, 0x48, 0x59, 0x73], 4); // "pHYs"
+  v.setUint32(8, ppm); v.setUint32(12, ppm); chunk[16] = 1; // unit: metre
+  v.setUint32(17, crc32(chunk.subarray(4, 17)));
+  const at = 8 + 25; // after the signature and IHDR
+  const out = new Uint8Array(png.length + chunk.length);
+  out.set(png.subarray(0, at)); out.set(chunk, at); out.set(png.subarray(at), at + chunk.length);
+  return out;
+}

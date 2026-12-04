@@ -279,8 +279,11 @@
           <button id="floatFixBtn" title="Moves every loose piece onto the back sheet (undo with Ctrl+Z)">Put loose pieces on the back sheet</button>
         </div>
         <h3 class="sub">For printing and cutting</h3>
+        <div class="col">
+          <button id="ptcBtn" disabled title="One image per sheet, sized for Cricut / Silhouette Print Then Cut (6.75 × 9.25 in). The machine prints its own alignment marks and cuts each sheet out, holes included.">Print Then Cut images (Cricut / Silhouette)</button>
+        </div>
         <label class="field" title="The size each sheet is printed at. Every sheet gets its own page, at exactly the same size, with marks to line them up.">
-          <span>Print size</span>
+          <span>Page size (PDF and SVG)</span>
           <select id="printSize">
             <option value="a4" selected>A4 page (210 × 297 mm)</option>
             <option value="a5">A5 page (148 × 210 mm)</option>
@@ -291,8 +294,8 @@
           </select>
         </label>
         <div class="col">
-          <button id="pdfBtn" disabled title="One page per sheet, back to front, same size on every page, with corner marks for lining them up">Printable PDF</button>
-          <button id="cutBtn" disabled title="SVG outlines of every sheet, at the print size, for a Cricut, Silhouette or laser cutter">Cutting files (SVG)</button>
+          <button id="pdfBtn" disabled title="One page per sheet, back to front, same size on every page, with corner marks for lining them up. For cutting by hand or on a laser cutter.">Printable PDF (hand or laser cutting)</button>
+          <button id="cutBtn" disabled title="SVG outlines of every sheet in millimetres, lining up with the PDF, for a laser cutter (or a plotter with a camera or a jig). For Cricut / Silhouette use Print Then Cut images instead.">Cut lines (SVG, laser cutters)</button>
         </div>
         <h3 class="sub">Project</h3>
         <div class="col">
