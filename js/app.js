@@ -323,6 +323,73 @@ function updateCounts() {
 function invalidate() {
   S.layerCache = null;
   if (S.view === '3d' || S.view === 'sheets') schedule3D();
+  scheduleFloatCheck();
+}
+
+// ───────────────────────── floating pieces (card builds) ─────────────────────────
+// On card or foam board, a piece of a sheet that doesn't connect to the sheet's outer edge
+// (a cloud, a bird) falls off once it's cut out. On clear perspex that's fine: the sheet
+// holds it. So for the solid "everything in front" sheets, find such pieces and say so.
+let floatTimer = 0;
+function scheduleFloatCheck() {
+  clearTimeout(floatTimer);
+  floatTimer = setTimeout(checkFloating, 400);
+}
+
+/** Pieces of each sheet (as cut for card: this layer and everything in front) not joined to the picture's edge. */
+function findFloating() {
+  const { W, H, labels } = S, N = W * H, minArea = Math.max(40, Math.round(N * 0.0005));
+  const out = [], seen = new Uint8Array(N), queue = new Int32Array(N);
+  for (let i = 1; i < S.n; i++) {
+    seen.fill(0);
+    let head = 0, tail = 0;
+    // everything on this sheet that's reachable from the border stays attached
+    for (let p = 0; p < N; p++) {
+      const x = p % W, y = (p / W) | 0;
+      if ((x === 0 || y === 0 || x === W - 1 || y === H - 1) && labels[p] >= i) { seen[p] = 1; queue[tail++] = p; }
+    }
+    const flood = () => {
+      while (head < tail) {
+        const p = queue[head++], x = p % W;
+        const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+        for (const q of nb) if (q >= 0 && !seen[q] && labels[q] >= i) { seen[q] = 1; queue[tail++] = q; }
+      }
+    };
+    flood();
+    for (let s = 0; s < N; s++) {
+      if (seen[s] || labels[s] < i) continue;
+      const from = tail;
+      seen[s] = 1; queue[tail++] = s;
+      flood();
+      if (tail - from >= minArea) out.push({ sheet: i, pixels: queue.slice(from, tail) });
+    }
+  }
+  return out;
+}
+
+function checkFloating() {
+  const box = $('#floatWarn');
+  if (!S.depth || $('#style').value !== 'cumulative') { box.classList.add('hidden'); S.floating = null; return; }
+  S.floating = findFloating();
+  if (!S.floating.length) { box.classList.add('hidden'); return; }
+  const sheets = [...new Set(S.floating.map((f) => f.sheet + 1))];
+  $('#floatText').textContent = `${S.floating.length} piece${S.floating.length > 1 ? 's' : ''} on sheet${sheets.length > 1 ? 's' : ''} ${sheets.join(', ')} ` +
+    `${S.floating.length > 1 ? "don't" : "doesn't"} reach the edge of the picture, so cut from card ${S.floating.length > 1 ? 'they' : 'it'} would come loose. ` +
+    'Glue each one to the sheet behind with a foam pad, print on clear sheets instead, or put them on the back sheet.';
+  box.classList.remove('hidden');
+}
+
+function floatingToBack() {
+  if (!S.floating?.length) return;
+  pushUndo();
+  // moving a piece can cut another loose (a ring around it, say): repeat until none are left
+  for (let pass = 0, pieces = S.floating; pass < 6 && pieces.length; pass++) {
+    for (const f of pieces) for (const p of f.pixels) S.overrides[p] = 0;
+    applyOverrides();
+    pieces = findFloating();
+  }
+  afterEdit();
+  setStatus('Moved the loose pieces onto the back sheet. Ctrl+Z to undo.', 'ok');
 }
 
 // ───────────────────────── rendering ─────────────────────────
@@ -1571,6 +1638,7 @@ function init() {
   $('#openProjectBtn').onclick = () => $('#projectInput').click();
   $('#projectInput').onchange = (e) => { if (e.target.files[0]) openProject(e.target.files[0]); e.target.value = ''; };
   $('#saveBtn').onclick = saveProject;
+  $('#floatFixBtn').onclick = floatingToBack;
   $('#pdfBtn').onclick = downloadPdf;
   $('#viewerBtn').onclick = openInViewer;
   $('#cutBtn').onclick = downloadCutFiles;

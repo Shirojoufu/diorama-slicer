@@ -237,3 +237,5 @@ header .modeSwitch button.on { background: var(--accent-2); color: #fff; }
   .zoomBar { right: 6px; bottom: 6px; }
   #drop { inset: 8px; text-align: center; padding: 8px; }
 }
+.warnBox { margin: 12px 0 4px; padding: 10px 12px; border: 1px solid #6b5520; background: #2a2414; border-radius: 8px; font-size: 13px; line-height: 1.45; }
+.warnBox p { margin: 0 0 8px; color: #f0d68a; }
