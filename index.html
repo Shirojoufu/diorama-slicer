@@ -11,6 +11,10 @@
     <h1>Diorama Slicer</h1>
     <span class="sub">Split a photo into depth layers for a shadow-box diorama</span>
     <div class="spacer"></div>
+    <div class="seg modeSwitch" id="uiMode" title="Simple shows only what you need to get started. Advanced shows every fine-tuning setting.">
+      <button data-ui="simple" class="on">Simple</button>
+      <button data-ui="advanced">Advanced</button>
+    </div>
     <a class="helpLink" href="guide.html" target="_blank" rel="noopener">How to use</a>
     <button id="openBtn" class="primary">Open photo…</button>
     <input type="file" id="fileInput" accept="image/*" hidden>
@@ -25,9 +29,9 @@
         <p class="status" id="depthStatus">No photo loaded.</p>
         <div class="row">
           <button id="redoDepthBtn" disabled>Re-estimate</button>
-          <button id="loadDepthBtn" disabled title="Use a depth map you made elsewhere (white = near)">Load depth map…</button>
+          <button class="adv" id="loadDepthBtn" disabled title="Use a depth map you made elsewhere (white = near)">Load depth map…</button>
         </div>
-        <label class="field">
+        <label class="field adv">
           <span>Working resolution</span>
           <select id="procSize">
             <option value="1024">1024 px (fast)</option>
@@ -37,15 +41,15 @@
             <option value="0">Original size</option>
           </select>
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>Smooth depth <output id="smoothOut"></output></span>
           <input type="range" id="smooth" min="0" max="30" value="2">
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>Snap to edges <output id="snapOut"></output></span>
           <input type="range" id="snap" min="0" max="40" value="8">
         </label>
-        <label class="check"><input type="checkbox" id="invert"> Invert depth (near ↔ far)</label>
+        <label class="check adv"><input type="checkbox" id="invert"> Invert depth (near ↔ far)</label>
       </section>
 
       <section>
@@ -65,7 +69,7 @@
           <p class="hint" id="suggestText"></p>
           <button id="suggestBtn">Use suggested layers</button>
         </div>
-        <div id="depthCuts">
+        <div class="adv" id="depthCuts">
         <button id="autoBtn" disabled>Auto-balance cut points</button>
         <label class="field">
           <span>Remove specks smaller than <output id="specksOut"></output></span>
@@ -157,17 +161,27 @@
             <b id="touchTitle">Touch up</b>
             <div class="seg" id="touchMode">
               <button data-mode="1" class="on" title="Replace marks with the surrounding scenery, keeping the picture's texture">Heal</button>
-              <button data-mode="2" title="Make this part of the sheet transparent">Erase</button>
+              <button data-mode="2" title="Take this part off the sheet: move it to another layer, or delete it">Erase</button>
               <button data-mode="0" title="Undo healing or erasing where you paint">Restore</button>
             </div>
-            <label class="touchSize">Size <input type="range" id="touchSize" min="4" max="300" value="30"></label>
+            <label class="touchSize" title="Brush: paint by hand. Pick by colour / AI outline: click an object (Shift+click: every object of that colour), or drag across several, using the whole picture; only this sheet changes.">Select
+              <select id="touchSelect">
+                <option value="brush" selected>Brush</option>
+                <option value="colour">Pick by colour</option>
+                <option value="ai">AI outline</option>
+              </select>
+            </label>
+            <label class="touchSize hidden" id="touchTolWrap" title="How different a colour can be and still count as part of the object">Tolerance <input type="range" id="touchTol" min="5" max="200" value="60"></label>
+            <label class="touchSize hidden" id="touchToWrap" title="Where the erased part goes. Moving it keeps it in the diorama on another sheet; deleting removes it.">Erased part <select id="touchTo"></select></label>
+            <label class="touchSize" id="touchSizeWrap">Size <input type="range" id="touchSize" min="4" max="300" value="30"></label>
+            <label class="touchSize" title="Show the whole original picture faintly behind this sheet">Full picture <input type="range" id="touchUnderOp" min="0" max="100" value="35"></label>
             <button id="touchUndo" disabled>Undo</button>
             <button id="touchClear">Clear</button>
             <span id="touchInfo" class="hint"></span>
             <button id="touchDone" class="primary">Done</button>
           </div>
           <div id="touchStage">
-            <div id="touchWrap"><canvas id="touchCanvas"></canvas><canvas id="touchMask"></canvas></div>
+            <div id="touchWrap"><canvas id="touchUnder"></canvas><canvas id="touchCanvas"></canvas><canvas id="touchMask"></canvas></div>
             <div id="touchCursor" class="hidden"></div>
           </div>
         </div>
@@ -194,7 +208,7 @@
         </div>
       </div>
 
-      <div id="histWrap"><canvas id="hist"></canvas></div>
+      <div class="adv" id="histWrap"><canvas id="hist"></canvas></div>
     </section>
 
     <!-- ───────────── Right: layer list + export ───────────── -->
@@ -215,36 +229,36 @@
             <option value="custom" hidden>Custom</option>
           </select>
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>Layer shape</span>
           <select id="style">
             <option value="cumulative">Solid — includes everything in front (no cut-outs, easier to cut)</option>
             <option value="exact" selected>Exact — only this layer's pixels</option>
           </select>
         </label>
-        <label class="check"><input type="checkbox" id="solidBack" checked> Back layer is the full picture</label>
-        <label class="check"><input type="checkbox" id="fillHidden" checked> Fill hidden areas with surrounding scenery</label>
-        <label class="check" title="Copies real grain and detail from the visible picture onto filled areas, so they don't look blurred"><input type="checkbox" id="texture" checked> Keep the picture's texture in filled areas</label>
-        <label class="field" title="Also replaces each layer's pixels this close to anything in front of it with the clean fill, so no light outline of the front object is left behind it">
+        <label class="check adv"><input type="checkbox" id="solidBack" checked> Back layer is the full picture</label>
+        <label class="check adv"><input type="checkbox" id="fillHidden" checked> Fill hidden areas with surrounding scenery</label>
+        <label class="check adv" title="Copies real grain and detail from the visible picture onto filled areas, so they don't look blurred"><input type="checkbox" id="texture" checked> Keep the picture's texture in filled areas</label>
+        <label class="field adv" title="Also replaces each layer's pixels this close to anything in front of it with the clean fill, so no light outline of the front object is left behind it">
           <span>Clean edges behind objects <output id="cleanEdgeOut"></output></span>
           <input type="range" id="cleanEdge" min="0" max="40" value="10">
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>Bleed (overlap) <output id="bleedOut"></output></span>
           <input type="range" id="bleed" min="0" max="40" value="2">
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>White cutting border <output id="borderOut"></output></span>
           <input type="range" id="border" min="0" max="60" value="0">
         </label>
-        <label class="field">
+        <label class="field adv">
           <span>Soft edge <output id="featherOut"></output></span>
           <input type="range" id="feather" min="0" max="20" value="0">
         </label>
-        <label class="check"><input type="checkbox" id="cutLine"> Draw a cut line around each layer</label>
+        <label class="check adv"><input type="checkbox" id="cutLine"> Draw a cut line around each layer</label>
         <div class="col">
           <button id="zipBtn" class="primary" disabled>Download all layers (.zip)</button>
-          <button id="depthBtn" disabled>Download depth map</button>
+          <button class="adv" id="depthBtn" disabled>Download depth map</button>
         </div>
         <p class="hint">Every layer is exported at the same size so they line up. Print them all at the same scale, cut along the edges, and stack them back to front with foam-board spacers.</p>
       </section>

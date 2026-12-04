@@ -187,7 +187,14 @@ body.dragging #drop:not(.hidden) .big { color: var(--accent); }
 #touchWrap { position: relative; background: repeating-conic-gradient(#d9dce2 0 25%, #f4f5f7 0 50%) 0 0 / 16px 16px; box-shadow: 0 2px 12px #0008; }
 #touchWrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 #touchMask { opacity: .45; }
+#touchUnder { opacity: .35; }
+#touchStage.select { cursor: crosshair; }
 #touchCursor { position: absolute; border: 1.5px solid #fff; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; box-shadow: 0 0 0 1px #000a; }
 .sheet .cap .lname { flex: 1; }
 header .helpLink { color: var(--text); text-decoration: none; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; margin-right: 8px; font-size: 13.5px; }
 header .helpLink:hover { border-color: #48505e; background: #2a2f39; }
+
+body.simple .adv { display: none !important; }
+header .modeSwitch { margin-right: 10px; }
+header .modeSwitch button { padding: 5px 12px; font-size: 13px; }
+header .modeSwitch button.on { background: var(--accent-2); color: #fff; }

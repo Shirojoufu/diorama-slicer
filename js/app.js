@@ -658,21 +658,64 @@ async function buildSheets() {
   });
 }
 
+// ───────────────────────── simple / advanced ─────────────────────────
+// Simple hides the fine-tuning controls (marked class="adv" in the page); the choice is remembered.
+const UI_KEY = 'diorama-slicer.ui';
+function setUiMode(mode) {
+  document.body.classList.toggle('simple', mode === 'simple');
+  $$('#uiMode button').forEach((b) => b.classList.toggle('on', b.dataset.ui === mode));
+  try { localStorage.setItem(UI_KEY, mode); } catch { /* storage blocked */ }
+  requestAnimationFrame(() => { renderHist(); if (touchUI.i >= 0) fitTouch(); });
+}
+function bindUiMode() {
+  let mode = 'simple';
+  try { mode = localStorage.getItem(UI_KEY) || 'simple'; } catch { /* storage blocked */ }
+  $$('#uiMode button').forEach((b) => (b.onclick = () => setUiMode(b.dataset.ui)));
+  setUiMode(mode);
+}
+
 // ───────────────────────── touch up one sheet ─────────────────────────
 // Paint over leftover marks on a single exported sheet: Heal replaces them with the
 // surrounding scenery (same fill and texture as hidden areas), Erase makes them
 // transparent, Restore undoes either. Stored per sheet in S.touch and applied by buildLayer.
-const touchUI = { i: -1, mode: 1, down: false, last: null, undo: [] };
+const touchUI = { i: -1, mode: 1, down: false, last: null, undo: [], stroke: null };
+
+/** Erase can move what's erased onto another layer instead of deleting it: -1 = delete. */
+function eraseTarget() { return touchUI.mode === 2 ? +$('#touchTo').value : -1; }
+
+function fillTouchTargets(i) {
+  const sel = $('#touchTo');
+  sel.innerHTML = '';
+  const add = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); };
+  // nearest layers first: the one behind, then the one in front, then the rest
+  const order = [i - 1, i + 1, ...Array.from({ length: S.n }, (_, k) => k)].filter((k, n, a) => k >= 0 && k < S.n && k !== i && a.indexOf(k) === n);
+  for (const k of order) add(k, `Move to layer ${k + 1}${k === 0 ? ' (back)' : k === S.n - 1 ? ' (front)' : ''}${k === i - 1 ? ', the one behind' : k === i + 1 ? ', the one in front' : ''}`);
+  add(-1, 'Delete it (nowhere)');
+  sel.value = order.length ? order[0] : -1;
+}
+
+function syncTouchMode() {
+  const sel = $('#touchSelect').value;
+  $('#touchToWrap').classList.toggle('hidden', touchUI.mode !== 2);
+  $('#touchTolWrap').classList.toggle('hidden', sel !== 'colour');
+  $('#touchSizeWrap').classList.toggle('hidden', sel !== 'brush');
+  $('#touchStage').classList.toggle('select', sel !== 'brush');
+  if (sel !== 'brush') $('#touchCursor').classList.add('hidden');
+}
 
 function openTouch(i) {
   S.touch ??= [];
   S.touch[i] ??= new Uint8Array(S.W * S.H);
   Object.assign(touchUI, { i, undo: [], down: false });
   $('#touchTitle').textContent = `Touch up ${layerFileName(i)}`;
+  fillTouchTargets(i);
+  syncTouchMode();
   $('#sheets').classList.add('hidden');
   $('#touch').classList.remove('hidden');
-  const c = $('#touchCanvas'), m = $('#touchMask');
-  c.width = m.width = S.W; c.height = m.height = S.H;
+  const c = $('#touchCanvas'), m = $('#touchMask'), u = $('#touchUnder');
+  c.width = m.width = u.width = S.W; c.height = m.height = u.height = S.H;
+  u.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(S.rgba), S.W, S.H), 0, 0);
+  touchUI.ai = null;
   fitTouch();
   drawTouch();
 }
@@ -710,18 +753,149 @@ function touchPoint(e) {
 }
 
 function touchStamp(x, y, rad) {
-  const mask = S.touch[touchUI.i], v = touchUI.mode, W = S.W, H = S.H;
+  // moving to another layer collects the stroke first and applies it on release
+  const moving = eraseTarget() >= 0;
+  const mask = moving ? touchUI.stroke : S.touch[touchUI.i], v = moving ? 1 : touchUI.mode, W = S.W, H = S.H;
   const x0 = Math.max(0, Math.floor(x - rad)), x1 = Math.min(W - 1, Math.ceil(x + rad));
   const y0 = Math.max(0, Math.floor(y - rad)), y1 = Math.min(H - 1, Math.ceil(y + rad));
   for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
     if ((xx - x) ** 2 + (yy - y) ** 2 <= rad * rad) mask[yy * W + xx] = v;
   }
   const ctx = $('#touchMask').getContext('2d');
-  ctx.fillStyle = ['#3ddc84', '#4da3ff', '#ff4d4d'][v];
+  ctx.fillStyle = moving ? '#e0c341' : ['#3ddc84', '#4da3ff', '#ff4d4d'][v];
   ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
 }
 
+// ── Touch up by selection: pick objects on the whole picture, change only this sheet ──
+function touchImagePt(cx, cy) {
+  const r = $('#touchWrap').getBoundingClientRect(), s = S.W / r.width;
+  const x = Math.floor((cx - r.left) * s), y = Math.floor((cy - r.top) * s);
+  return x < 0 || y < 0 || x >= S.W || y >= S.H ? null : { x, y, s };
+}
+
+/** Apply the current tool to a selected area: move it to another layer, or heal/delete/restore it on this sheet. */
+async function touchApplyMask(mask, what) {
+  const i = touchUI.i, N = S.W * S.H, to = eraseTarget();
+  let n = 0;
+  if (to >= 0) {
+    pushUndo();
+    for (let p = 0; p < N; p++) if (mask[p] && S.labels[p] === i) { S.overrides[p] = to; n++; }
+    if (!n) {
+      S.undo.pop(); updateEditButtons();
+      $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H);
+      $('#touchInfo').textContent = `${what}, but none of it is on this sheet.`;
+      return;
+    }
+    touchUI.undo.push('move');
+    afterEdit();
+    $('#touchInfo').textContent = `${what}: moved ${((n / N) * 100).toFixed(2)}% of the picture to layer ${to + 1}.`;
+    await touchRebuild(true);
+    return;
+  }
+  touchUI.undo.push(S.touch[i].slice());
+  if (touchUI.undo.length > 20) touchUI.undo.shift();
+  const v = touchUI.mode;
+  for (let p = 0; p < N; p++) if (mask[p]) { S.touch[i][p] = v; n++; }
+  await touchRebuild();
+  $('#touchInfo').textContent = `${what}: ${['restored', 'healed', 'deleted'][v]} ${((n / N) * 100).toFixed(2)}% of the picture on this sheet.`;
+}
+
+function touchShowSel(acc) {
+  const ctx = $('#touchMask').getContext('2d'), img = ctx.createImageData(S.W, S.H), d = img.data;
+  for (let p = 0; p < acc.length; p++) if (acc[p]) { d[p * 4] = 224; d[p * 4 + 1] = 195; d[p * 4 + 2] = 65; d[p * 4 + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+}
+
+function touchSelStart(e) {
+  touchUI.sel = { start: e, moved: false, last: { x: e.clientX, y: e.clientY }, acc: null, grow: null, pts: [], objects: 0, raf: 0 };
+}
+
+function touchSelVisit(cx, cy) {
+  const sel = touchUI.sel, pt = touchImagePt(cx, cy);
+  if (!pt) return;
+  if (!sel.acc) { // AI: a point every ~20 screen px, and a trail
+    const prev = sel.pts[sel.pts.length - 1];
+    if (!prev || Math.hypot(cx - prev.cx, cy - prev.cy) >= 20) sel.pts.push({ x: pt.x, y: pt.y, cx, cy });
+    const ctx = $('#touchMask').getContext('2d');
+    ctx.fillStyle = '#e0c341';
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4 * pt.s, 0, Math.PI * 2); ctx.fill();
+    return;
+  }
+  const p = pt.y * S.W + pt.x;
+  if (sel.acc[p]) return;
+  if (sel.grow(p, num('touchTol'), sel.acc) > 0) sel.objects++;
+  sel.raf ||= requestAnimationFrame(() => { sel.raf = 0; if (touchUI.sel === sel) touchShowSel(sel.acc); });
+}
+
+function touchSelMove(e) {
+  const sel = touchUI.sel;
+  if (!sel.moved) {
+    if (Math.hypot(e.clientX - sel.start.clientX, e.clientY - sel.start.clientY) < 5) return;
+    sel.moved = true;
+    if ($('#touchSelect').value === 'colour') {
+      sel.acc = new Uint8Array(S.W * S.H);
+      sel.grow = makeGrower(colourChannels(), S.W, S.H, Math.round(S.W * S.H * 0.15));
+    }
+    touchSelVisit(sel.start.clientX, sel.start.clientY);
+  }
+  const steps = Math.max(1, Math.ceil(Math.hypot(e.clientX - sel.last.x, e.clientY - sel.last.y) / 3));
+  for (let k = 1; k <= steps; k++) touchSelVisit(sel.last.x + (e.clientX - sel.last.x) * k / steps, sel.last.y + (e.clientY - sel.last.y) * k / steps);
+  sel.last = { x: e.clientX, y: e.clientY };
+}
+
+async function touchSelEnd() {
+  const sel = touchUI.sel;
+  touchUI.sel = null;
+  if (!sel) return;
+  const N = S.W * S.H, hole = Math.round(N * 0.02), byAI = $('#touchSelect').value === 'ai';
+  let mask = null, what;
+  if (!sel.moved) {
+    const pt = touchImagePt(sel.start.clientX, sel.start.clientY);
+    if (!pt) return;
+    const seed = pt.y * S.W + pt.x;
+    if (!byAI) {
+      if (sel.start.shiftKey) {
+        const r = pickSimilar(colourChannels(), S.W, S.H, seed, num('touchTol'), hole);
+        mask = r.mask; what = `Picked ${r.found} matching object${r.found === 1 ? '' : 's'}`;
+      } else { mask = pickObject(colourChannels(), S.W, S.H, seed, num('touchTol'), hole); what = 'Picked an object'; }
+    } else {
+      // same spot again → next outline (smaller/larger), like Pick object's AI outline
+      const a = touchUI.ai;
+      if (a && a.masks.length > 1 && Math.hypot(pt.x - a.x, pt.y - a.y) <= 6 * pt.s && touchUI.undo.length) {
+        touchUndo();
+        a.idx = (a.idx + 1) % a.masks.length;
+      } else {
+        const res = await samOutlines([[pt.x, pt.y]]);
+        if (!res || !res.masks.length) { $('#touchInfo').textContent = res ? 'No outline found there.' : 'AI outline is not available.'; return; }
+        let best = 0;
+        res.scores.forEach((sc, k) => { if (sc > res.scores[best]) best = k; });
+        touchUI.ai = { x: pt.x, y: pt.y, masks: res.masks, idx: best };
+      }
+      mask = touchUI.ai.masks[touchUI.ai.idx];
+      what = `AI outline ${touchUI.ai.idx + 1} of ${touchUI.ai.masks.length} (click again for another)`;
+    }
+  } else if (sel.acc) {
+    fillHoles(sel.acc, S.W, S.H, hole);
+    mask = sel.acc;
+    what = `Picked ${sel.objects} object${sel.objects === 1 ? '' : 's'} along the stroke`;
+  } else {
+    const pts = sel.pts.length <= 10 ? sel.pts : Array.from({ length: 10 }, (_, k) => sel.pts[Math.round(k * (sel.pts.length - 1) / 9)]);
+    if (!pts.length) return;
+    const res = await samOutlines(pts.map((q) => [q.x, q.y]));
+    if (!res || !res.masks.length) { $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); $('#touchInfo').textContent = res ? 'No outline found along that stroke.' : 'AI outline is not available.'; return; }
+    let best = 0;
+    res.scores.forEach((sc, k) => { if (sc > res.scores[best]) best = k; });
+    mask = res.masks[best];
+    touchUI.ai = null;
+    what = `AI outline from ${pts.length} points`;
+  }
+  if (!sel.moved && !byAI) touchUI.ai = null;
+  await touchApplyMask(mask, what);
+}
+
 function touchMove(e) {
+  if (touchUI.sel) { touchSelMove(e); return; }
+  if ($('#touchSelect').value !== 'brush') return;
   const cur = $('#touchCursor'), st = $('#touchStage').getBoundingClientRect(), size = num('touchSize');
   cur.classList.remove('hidden');
   cur.style.left = `${e.clientX - st.left}px`; cur.style.top = `${e.clientY - st.top}px`;
@@ -737,16 +911,32 @@ async function touchEnd() {
   if (!touchUI.down) return;
   touchUI.down = false;
   touchUI.last = null;
+  const to = eraseTarget();
+  if (to >= 0 && touchUI.stroke) {
+    // move this sheet's own pixels under the stroke onto the chosen layer (like Pick object)
+    const i = touchUI.i, st = touchUI.stroke, N = S.W * S.H;
+    touchUI.stroke = null;
+    let n = 0;
+    pushUndo();
+    for (let p = 0; p < N; p++) if (st[p] && S.labels[p] === i) { S.overrides[p] = to; n++; }
+    if (!n) { S.undo.pop(); updateEditButtons(); touchUI.undo.pop(); $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); return; }
+    afterEdit(); // relabels; every sheet is rebuilt
+    $('#touchInfo').textContent = `Moved ${((n / N) * 100).toFixed(2)}% of the picture to layer ${to + 1}.`;
+    await touchRebuild(true);
+    return;
+  }
   await touchRebuild();
 }
 
-async function touchRebuild() {
+async function touchRebuild(keepInfo = false) {
   busy.show('Updating sheet…');
   await nextFrame();
   const img = buildLayer(touchUI.i);
   if (S.layerCache) S.layerCache[touchUI.i] = img;
   busy.hide();
-  drawTouch();
+  const info = $('#touchInfo').textContent;
+  await drawTouch();
+  if (keepInfo) $('#touchInfo').textContent = info;
 }
 
 function touchKey(e) {
@@ -759,7 +949,9 @@ function touchKey(e) {
 
 function touchUndo() {
   if (!touchUI.undo.length) return;
-  S.touch[touchUI.i] = touchUI.undo.pop();
+  const u = touchUI.undo.pop();
+  if (u === 'move') undo(); // a move to another layer lives in the main undo history
+  else S.touch[touchUI.i] = u;
   touchRebuild();
 }
 
@@ -768,19 +960,25 @@ function bindTouch() {
   stage.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || touchUI.i < 0) return;
     stage.setPointerCapture(e.pointerId);
-    touchUI.undo.push(S.touch[touchUI.i].slice());
+    if ($('#touchSelect').value !== 'brush') { touchSelStart(e); return; }
+    if (eraseTarget() >= 0) { touchUI.stroke = new Uint8Array(S.W * S.H); touchUI.undo.push('move'); }
+    else touchUI.undo.push(S.touch[touchUI.i].slice());
     if (touchUI.undo.length > 20) touchUI.undo.shift();
     touchUI.down = true;
     touchUI.last = null;
     touchMove(e);
   });
   stage.addEventListener('pointermove', touchMove);
-  stage.addEventListener('pointerup', touchEnd);
-  stage.addEventListener('pointercancel', touchEnd);
+  const up = () => (touchUI.sel ? touchSelEnd() : touchEnd());
+  stage.addEventListener('pointerup', up);
+  stage.addEventListener('pointercancel', up);
+  $('#touchSelect').onchange = () => { touchUI.ai = null; syncTouchMode(); };
+  $('#touchUnderOp').addEventListener('input', () => { $('#touchUnder').style.opacity = num('touchUnderOp') / 100; });
   stage.addEventListener('pointerleave', () => $('#touchCursor').classList.add('hidden'));
   $$('#touchMode button').forEach((b) => (b.onclick = () => {
     touchUI.mode = +b.dataset.mode;
     $$('#touchMode button').forEach((x) => x.classList.toggle('on', x === b));
+    syncTouchMode();
   }));
   $('#touchUndo').onclick = touchUndo;
   $('#touchDone').onclick = closeTouch;
@@ -1121,6 +1319,7 @@ function init() {
   }
   bindOutputs();
   bindTouch();
+  bindUiMode();
 
   // ask on the first visit; if allowed, fetch the depth model now so the first photo is quick
   askModels().then((ok) => {
