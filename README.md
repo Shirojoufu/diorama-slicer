@@ -26,7 +26,14 @@ Splits a photo into depth layers for a diorama / shadow-box effect. It runs enti
    - **Card or foam board stack:** each layer includes everything in front of it, so there are no holes to cut out.
    - **Original picture on every layer:** each sheet is the untouched picture from its depth forward, with no cut-outs and nothing painted in.
 
-   Other options: hidden areas filled with the surrounding scenery (push-pull inpainting, with the picture's own texture copied in and light outlines around objects cleaned away), bleed/overlap, a white cutting border, a soft edge and a cut line. You get a ZIP whose `layers/` folder holds `01-back.png` … `NN-front.png`, ready to drop into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer), plus the depth map and build instructions.
+   Other options: hidden areas filled with the surrounding scenery (push-pull inpainting, with the picture's own texture copied in and light outlines around objects cleaned away), layers extended a little way behind the objects in front of them so no gap shows from an angle, bleed/overlap, a white cutting border, a soft edge and a cut line. You get a ZIP whose `layers/` folder holds `01-back.png` … `NN-front.png` (named after your sheets if you name them), plus the depth map and build instructions.
+7. **Taking it further.**
+   - **Open in Diorama Viewer** sends the sheets straight into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer) in a new tab, no ZIP needed.
+   - **Printable PDF:** one page per sheet at a real size (A5 to A3, Letter, 5×7 or 8×10 in), all at the same scale, with corner marks for lining them up.
+   - **Cutting files (SVG):** the outline of every sheet in millimetres, lining up with the PDF, for a Cricut, Silhouette or laser cutter.
+   - **Save project:** one `.diorama` file holds the picture, depth, every pick and touch-up, sheet names and settings; open it later to carry on.
+
+The app has a **Simple** mode (the essentials) and an **Advanced** mode (every setting), zoom and pan (scroll wheel, middle- or Space-drag, pinch), a phone and tablet layout, and a **Try an example** button.
 
 ## Run locally
 
@@ -65,7 +72,13 @@ You need WebGL2, which every current browser has. WebGPU makes depth estimation 
 | `js/segment.js` | Segment Anything outlines for AI picking |
 | `js/consent.js` | Asks before any model is downloaded |
 | `js/imageops.js` | Blur, guided filter, k-means cuts, layer-count suggestion, cleanup, object picking, distance transform, push-pull fill, texture transfer |
-| `js/zip.js` | Minimal ZIP writer |
+| `js/zip.js` | Minimal ZIP writer and reader |
+| `js/print.js` | Page layout, outline tracing for SVG cut files, minimal PDF writer |
+| `js/zoom.js` | Zoom and pan |
+| `js/ai-lib.js` | Loads Transformers.js and the models from this site |
+| `vendor/transformers-3.8.1/` | Transformers.js 3.8.1 (from npm) and its WebAssembly runtime |
+| `models/` | Depth Anything V2 Small (8-bit) and SlimSAM, verified copies of the Hugging Face files |
+| `samples/` | The Paper Whale example |
 
 ## Licence
 
