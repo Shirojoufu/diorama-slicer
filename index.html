@@ -11,6 +11,7 @@
     <h1>Diorama Slicer</h1>
     <span class="sub">Split a photo into depth layers for a shadow-box diorama</span>
     <div class="spacer"></div>
+    <a class="helpLink" href="guide.html" target="_blank" rel="noopener">How to use</a>
     <button id="openBtn" class="primary">Open photo…</button>
     <input type="file" id="fileInput" accept="image/*" hidden>
     <input type="file" id="depthInput" accept="image/*" hidden>
@@ -151,6 +152,25 @@
         <svg id="pickTrail" class="hidden"><polyline /></svg>
         <div id="preview3d" class="hidden"><div id="scene"></div></div>
         <div id="sheets" class="hidden"></div>
+        <div id="touch" class="hidden">
+          <div class="touchbar">
+            <b id="touchTitle">Touch up</b>
+            <div class="seg" id="touchMode">
+              <button data-mode="1" class="on" title="Replace marks with the surrounding scenery, keeping the picture's texture">Heal</button>
+              <button data-mode="2" title="Make this part of the sheet transparent">Erase</button>
+              <button data-mode="0" title="Undo healing or erasing where you paint">Restore</button>
+            </div>
+            <label class="touchSize">Size <input type="range" id="touchSize" min="4" max="300" value="30"></label>
+            <button id="touchUndo" disabled>Undo</button>
+            <button id="touchClear">Clear</button>
+            <span id="touchInfo" class="hint"></span>
+            <button id="touchDone" class="primary">Done</button>
+          </div>
+          <div id="touchStage">
+            <div id="touchWrap"><canvas id="touchCanvas"></canvas><canvas id="touchMask"></canvas></div>
+            <div id="touchCursor" class="hidden"></div>
+          </div>
+        </div>
         <dialog id="modelDialog" aria-labelledby="modelTitle">
           <h2 id="modelTitle">Download the AI models?</h2>
           <p>Diorama Slicer uses AI models that run <b>on your own device</b>. Your photos are never uploaded.</p>

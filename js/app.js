@@ -101,6 +101,7 @@ async function openFile(file) {
   S.name = (file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo';
   S.depthSrc = null;
   S.overrides = null;
+  S.touch = null;
   S.undo = [];
   S.active = 0;
   setupWorking();
@@ -131,6 +132,7 @@ function setupWorking() {
 
   // carry brush edits over a resolution change
   if (S.overrides && (S.W !== W || S.H !== H)) S.overrides = resampleNearest(S.overrides, S.W, S.H, W, H, Int8Array);
+  if (S.touch && (S.W !== W || S.H !== H)) S.touch = S.touch.map((t) => t && resampleNearest(t, S.W, S.H, W, H, Uint8Array));
   if (!S.overrides) S.overrides = new Int8Array(W * H).fill(-1);
   if (S.W !== W || S.H !== H) S.undo = [];
 
@@ -401,6 +403,7 @@ function selectLayer(i) {
 
 // ───────────────────────── views ─────────────────────────
 function setView(v) {
+  if (touchUI.i >= 0) closeTouch();
   S.view = v;
   $$('#viewTabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
   const has = !!S.source;
@@ -446,7 +449,12 @@ function buildLayer(i, o = exportOptions()) {
   const px = out.data;
   if (!inRegion) return out;
 
-  let fill = null, behind = null;
+  // per-sheet touch-ups (Each layer → Touch up): 1 = heal with surrounding scenery, 2 = erase
+  const touch = S.touch?.[i] ?? null;
+  let anyHeal = false;
+  if (touch) for (let p = 0; p < N; p++) if (touch[p] === 1) { anyHeal = true; break; }
+
+  let fill = null, behind = null, healFill = null;
   if (o.fillHidden && own > 0 && own < N) {
     // Fill from this layer's own pixels, but skip a thin rim next to other layers: rim
     // pixels carry blended object-edge colours that would smear glowing outlines into the
@@ -469,7 +477,7 @@ function buildLayer(i, o = exportOptions()) {
     let core = 0;
     const known = new Uint8Array(N);
     for (let p = 0; p < N; p++) {
-      if (own_[p] && fromOthers[p] > rim && (!behind || behind[p] > o.cleanEdge)) { known[p] = 1; core++; }
+      if (own_[p] && fromOthers[p] > rim && (!behind || behind[p] > o.cleanEdge) && !(touch && touch[p] === 1)) { known[p] = 1; core++; }
     }
     // light objects (a moon, a lamp, bright stars) shouldn't bleed their colour into hidden
     // areas: leave pixels much brighter than this layer's typical brightness out of the source
@@ -491,6 +499,17 @@ function buildLayer(i, o = exportOptions()) {
     }
     fill = pushPullFill(rgba, core > 0 ? known : own_, W, H);
     if (o.texture) addTexture(fill, rgba, texSource, W, H, 24, i + 1);
+  }
+
+  if (anyHeal) {
+    healFill = fill;
+    if (!healFill) {
+      // no scenery fill for this sheet (e.g. "Original picture"): heal from the rest of the sheet
+      const known = new Uint8Array(N);
+      for (let p = 0; p < N; p++) known[p] = region[p] && touch[p] !== 1 ? 1 : 0;
+      healFill = pushPullFill(rgba, known, W, H);
+      if (o.texture) addTexture(healFill, rgba, known, W, H, 24, i + 1);
+    }
   }
 
   const edge = o.bleed + o.border;
@@ -519,6 +538,10 @@ function buildLayer(i, o = exportOptions()) {
       r = rgba[p * 4]; g = rgba[p * 4 + 1]; b = rgba[p * 4 + 2];
     }
     if (d > edge) a = Math.round(255 * (1 - (d - edge) / o.feather));
+    if (touch && touch[p]) {
+      if (touch[p] === 2) a = 0;
+      else if (healFill) { r = healFill[p * 4]; g = healFill[p * 4 + 1]; b = healFill[p * 4 + 2]; }
+    }
     if (o.cutLine && dist) {
       let onLine;
       if (edge >= lineW) onLine = d > edge - lineW && d <= edge;
@@ -624,12 +647,150 @@ async function buildSheets() {
     cap.className = 'cap';
     cap.innerHTML = `<span class="swatch" style="background:${css(cols[i])}"></span>
       <span class="lname">${layerFileName(i)}<small>${((S.counts[i] / total) * 100).toFixed(1)}% of picture</small></span>
-      <button title="Download this layer as PNG">PNG</button>`;
-    cap.querySelector('button').onclick = (e) => { e.stopPropagation(); downloadLayer(i); };
+      <button class="touchBtn" title="Clean up marks on this sheet: heal them with the surrounding scenery, or erase them">Touch up</button>
+      <button class="pngBtn" title="Download this layer as PNG">PNG</button>`;
+    cap.querySelector('.pngBtn').onclick = (e) => { e.stopPropagation(); downloadLayer(i); };
+    cap.querySelector('.touchBtn').onclick = (e) => { e.stopPropagation(); openTouch(i); };
+    if (S.touch?.[i]?.some((v) => v)) cap.querySelector('.touchBtn').textContent = 'Touch up ✓';
     tile.append(box, cap);
     tile.onclick = () => selectLayer(i);
     grid.appendChild(tile);
   });
+}
+
+// ───────────────────────── touch up one sheet ─────────────────────────
+// Paint over leftover marks on a single exported sheet: Heal replaces them with the
+// surrounding scenery (same fill and texture as hidden areas), Erase makes them
+// transparent, Restore undoes either. Stored per sheet in S.touch and applied by buildLayer.
+const touchUI = { i: -1, mode: 1, down: false, last: null, undo: [] };
+
+function openTouch(i) {
+  S.touch ??= [];
+  S.touch[i] ??= new Uint8Array(S.W * S.H);
+  Object.assign(touchUI, { i, undo: [], down: false });
+  $('#touchTitle').textContent = `Touch up ${layerFileName(i)}`;
+  $('#sheets').classList.add('hidden');
+  $('#touch').classList.remove('hidden');
+  const c = $('#touchCanvas'), m = $('#touchMask');
+  c.width = m.width = S.W; c.height = m.height = S.H;
+  fitTouch();
+  drawTouch();
+}
+
+function closeTouch() {
+  const i = touchUI.i;
+  touchUI.i = -1;
+  $('#touch').classList.add('hidden');
+  $('#touchCursor').classList.add('hidden');
+  if (S.touch && i >= 0 && !S.touch[i].some((v) => v)) S.touch[i] = null;
+  if (S.view === 'sheets') { $('#sheets').classList.remove('hidden'); buildSheets(); }
+}
+
+function fitTouch() {
+  const box = $('#touchStage').getBoundingClientRect(), wrap = $('#touchWrap');
+  const k = Math.min(box.width / S.W, box.height / S.H);
+  wrap.style.width = `${Math.floor(S.W * k)}px`;
+  wrap.style.height = `${Math.floor(S.H * k)}px`;
+}
+
+async function drawTouch() {
+  const i = touchUI.i;
+  if (i < 0) return;
+  const img = S.layerCache?.[i] ?? buildLayer(i);
+  $('#touchCanvas').getContext('2d').putImageData(img, 0, 0);
+  $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H);
+  const n = S.touch[i].reduce((a, v) => a + (v ? 1 : 0), 0);
+  $('#touchUndo').disabled = !touchUI.undo.length;
+  $('#touchInfo').textContent = n ? `${((n / (S.W * S.H)) * 100).toFixed(2)}% of this sheet touched up.` : 'Paint over any mark you want gone.';
+}
+
+function touchPoint(e) {
+  const r = $('#touchWrap').getBoundingClientRect(), s = S.W / r.width;
+  return { x: (e.clientX - r.left) * s, y: (e.clientY - r.top) * s, s };
+}
+
+function touchStamp(x, y, rad) {
+  const mask = S.touch[touchUI.i], v = touchUI.mode, W = S.W, H = S.H;
+  const x0 = Math.max(0, Math.floor(x - rad)), x1 = Math.min(W - 1, Math.ceil(x + rad));
+  const y0 = Math.max(0, Math.floor(y - rad)), y1 = Math.min(H - 1, Math.ceil(y + rad));
+  for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
+    if ((xx - x) ** 2 + (yy - y) ** 2 <= rad * rad) mask[yy * W + xx] = v;
+  }
+  const ctx = $('#touchMask').getContext('2d');
+  ctx.fillStyle = ['#3ddc84', '#4da3ff', '#ff4d4d'][v];
+  ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
+}
+
+function touchMove(e) {
+  const cur = $('#touchCursor'), st = $('#touchStage').getBoundingClientRect(), size = num('touchSize');
+  cur.classList.remove('hidden');
+  cur.style.left = `${e.clientX - st.left}px`; cur.style.top = `${e.clientY - st.top}px`;
+  cur.style.width = cur.style.height = `${size}px`;
+  if (!touchUI.down) return;
+  const p = touchPoint(e), rad = (size / 2) * p.s, last = touchUI.last ?? p;
+  const steps = Math.max(1, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / Math.max(1, rad / 3)));
+  for (let k = 1; k <= steps; k++) touchStamp(last.x + (p.x - last.x) * k / steps, last.y + (p.y - last.y) * k / steps, rad);
+  touchUI.last = p;
+}
+
+async function touchEnd() {
+  if (!touchUI.down) return;
+  touchUI.down = false;
+  touchUI.last = null;
+  await touchRebuild();
+}
+
+async function touchRebuild() {
+  busy.show('Updating sheet…');
+  await nextFrame();
+  const img = buildLayer(touchUI.i);
+  if (S.layerCache) S.layerCache[touchUI.i] = img;
+  busy.hide();
+  drawTouch();
+}
+
+function touchKey(e) {
+  const sz = $('#touchSize');
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); touchUndo(); }
+  else if (e.key === 'Escape') closeTouch();
+  else if (e.key === '[') { sz.value = Math.max(4, num('touchSize') * 0.8); sz.dispatchEvent(new Event('input')); }
+  else if (e.key === ']') { sz.value = Math.min(300, num('touchSize') * 1.25); sz.dispatchEvent(new Event('input')); }
+}
+
+function touchUndo() {
+  if (!touchUI.undo.length) return;
+  S.touch[touchUI.i] = touchUI.undo.pop();
+  touchRebuild();
+}
+
+function bindTouch() {
+  const stage = $('#touchStage');
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || touchUI.i < 0) return;
+    stage.setPointerCapture(e.pointerId);
+    touchUI.undo.push(S.touch[touchUI.i].slice());
+    if (touchUI.undo.length > 20) touchUI.undo.shift();
+    touchUI.down = true;
+    touchUI.last = null;
+    touchMove(e);
+  });
+  stage.addEventListener('pointermove', touchMove);
+  stage.addEventListener('pointerup', touchEnd);
+  stage.addEventListener('pointercancel', touchEnd);
+  stage.addEventListener('pointerleave', () => $('#touchCursor').classList.add('hidden'));
+  $$('#touchMode button').forEach((b) => (b.onclick = () => {
+    touchUI.mode = +b.dataset.mode;
+    $$('#touchMode button').forEach((x) => x.classList.toggle('on', x === b));
+  }));
+  $('#touchUndo').onclick = touchUndo;
+  $('#touchDone').onclick = closeTouch;
+  $('#touchClear').onclick = () => {
+    if (!S.touch[touchUI.i].some((v) => v)) return;
+    touchUI.undo.push(S.touch[touchUI.i].slice());
+    S.touch[touchUI.i].fill(0);
+    touchRebuild();
+  };
+  addEventListener('resize', () => { if (touchUI.i >= 0) fitTouch(); });
 }
 
 async function build3D() {
@@ -959,6 +1120,7 @@ function init() {
     return;
   }
   bindOutputs();
+  bindTouch();
 
   // ask on the first visit; if allowed, fetch the depth model now so the first photo is quick
   askModels().then((ok) => {
@@ -1112,6 +1274,7 @@ function init() {
 
   addEventListener('keydown', (e) => {
     if (e.target.matches('input, select, textarea')) return;
+    if (touchUI.i >= 0) { touchKey(e); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
     const bs = $('#brushSize');
     if (e.key === '[') { bs.value = Math.max(4, num('brushSize') * 0.8); bs.dispatchEvent(new Event('input')); }

@@ -2,7 +2,7 @@
 
 Splits a photo into depth layers for a diorama / shadow-box effect. It runs entirely in the browser as a static site, so it works on GitHub Pages.
 
-**Try it:** https://shirojoufu.github.io/diorama-slicer/ — the layers it exports drop straight into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer).
+**Try it:** https://shirojoufu.github.io/diorama-slicer/ · [How to use](https://shirojoufu.github.io/diorama-slicer/guide.html) — the layers it exports drop straight into [Diorama Viewer](https://github.com/Shirojoufu/diorama-viewer).
 
 ## How it works
 
@@ -19,6 +19,7 @@ Splits a photo into depth layers for a diorama / shadow-box effect. It runs enti
    - **Pick object:** click once and the whole object, grown out by colour with its holes filled, moves onto the selected layer. **Shift+click** takes every object of that colour (all the clouds at once), and **dragging** takes every object the stroke crosses. Pick by **AI outline** uses [Segment Anything (SlimSAM)](https://huggingface.co/Xenova/slimsam-77-uniform) instead, which finds shaded or patterned objects by shape; click the same spot again for a smaller or larger outline.
    - **Start from a blank background:** for a layout that doesn't follow real depth, everything starts on the back layer and you pick each object onto the sheet you want.
    - **Paint layer:** a brush for anything else.
+   - **Touch up a sheet:** in the Each layer view, any single sheet can be cleaned afterwards. **Heal** paints over leftover marks with the surrounding scenery, **Erase** makes an area transparent, and **Restore** undoes either.
    - All of it can be undone.
 6. **Export.** Every layer is a full-size transparent PNG, so they all line up. The **Made for** preset picks sensible settings:
    - **Clear perspex sheets (Diorama Viewer)**, the default: each sheet carries only its own pixels, on top of a full back layer.
@@ -57,6 +58,7 @@ You need WebGL2, which every current browser has. WebGPU makes depth estimation 
 | File | Purpose |
 |---|---|
 | `index.html`, `style.css` | UI |
+| `guide.html` | Illustrated user guide |
 | `js/app.js` | App state, UI wiring, layer export, 3D preview |
 | `js/gl.js` | WebGL2 renderer (layer cutting/overlay shader) |
 | `js/depth.js` | Depth model loading and inference |
