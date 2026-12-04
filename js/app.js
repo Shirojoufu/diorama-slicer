@@ -1,11 +1,12 @@
 import {
-  resample, resampleNearest, boxBlur, guidedFilter, kmeansCuts, fixCuts,
-  cleanupSpecks, smoothOutlines, addTexture, autoPickObjects, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
+  resample, resampleNearest, boxBlur, guidedFilter, kmeansCuts, fixCuts, suggestLayers,
+  cleanupSpecks, smoothOutlines, pickSimilar, makeGrower, fillHoles, addTexture, autoPickObjects, keepObjectsWhole, snapToColours, despeckle, pickObject, distanceFrom, pushPullFill,
 } from './imageops.js';
-import { estimateDepth } from './depth.js';
+import { estimateDepth, preloadDepth } from './depth.js';
+import { askModels } from './consent.js';
 import { makeZip } from './zip.js';
 import { GLView } from './gl.js';
-import { outlinesAt, resetSegment } from './segment.js';
+import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -146,7 +147,27 @@ function setupWorking() {
   if (S.depthSrc) prepareDepth();
 }
 
-async function runDepth() {
+/** Turn model download progress events into "x / y MB". */
+function downloadMeter(files, e) {
+  files.set(e.file, e);
+  let loaded = 0, total = 0;
+  for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+  return { loaded, total, text: `${(loaded / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB` };
+}
+
+async function runDepth(explicit = false) {
+  busy.hide(); // don't cover the question, if one is asked
+  if (!(await askModels({ force: explicit }))) {
+    // no model: start from a blank back layer, so objects are picked by hand (or a depth map is loaded)
+    S.depthSrc = { data: new Float32Array([0]), w: 1, h: 1, label: 'none' };
+    setStatus('Depth model not downloaded. Everything starts on the back layer: pick each object onto its layer, or load a depth map. Press Re-estimate to download the model.', 'warn');
+    prepareDepth();
+    autoCuts();
+    $('#startFrom').value = 'blank';
+    $('#startFrom').dispatchEvent(new Event('change')); // relabels
+    busy.hide();
+    return;
+  }
   setStatus('Estimating depth…');
   busy.show('Loading depth model…', 'First run downloads the model (cached afterwards).', null);
   const files = new Map();
@@ -213,6 +234,20 @@ function prepareDepth() {
   S.depth = d;
   S.hist = hist;
   S.gl.setDepth(d);
+  S.suggest = suggestLayers(d, S.rgba);
+  showSuggestion();
+}
+
+/** "This picture looks like N layers" hint under the layer count, with a button to use it. */
+function showSuggestion() {
+  const sg = S.suggest, el = $('#suggest');
+  if (!sg || $('#startFrom').value === 'blank') { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  const same = sg.n === S.n;
+  $('#suggestText').textContent = same
+    ? `This picture looks like ${sg.n} layers.`
+    : `This picture looks like ${sg.n} layers (neighbouring slices that share the same colours and have no clear depth gap are counted as one).`;
+  $('#suggestBtn').textContent = same ? 'Use suggested cut points' : `Use ${sg.n} layers`;
 }
 
 function autoCuts() {
@@ -224,6 +259,11 @@ function relabel() {
   const { depth, cuts, W, H, base, labels, overrides } = S;
   if (!depth) return;
   const N = W * H;
+  if ($('#startFrom').value === 'blank') {
+    // everything stays on the back layer until it's picked onto another one
+    base.fill(0);
+    S.autoObjects = [];
+  } else {
   for (let p = 0; p < N; p++) {
     const d = depth[p];
     let L = 0;
@@ -243,6 +283,7 @@ function relabel() {
   despeckle(base, W, H, S.n, num('despeckle'));
   smoothOutlines(base, W, H, S.n, num('outline'));
   cleanupSpecks(base, W, H, sp * sp); // smoothing can leave tiny slivers
+  }
   applyOverrides();
   S.gl.setLabels(labels);
   updateCounts();
@@ -681,18 +722,51 @@ function pickAt(e) {
   const { r, s } = viewScale();
   const x = Math.floor((e.clientX - r.left) * s), y = Math.floor((e.clientY - r.top) * s);
   if (x < 0 || y < 0 || x >= S.W || y >= S.H) return;
-  if ($('#pickBy').value === 'ai') { aiPickAt(x, y, 6 * s); return; }
-  const N = S.W * S.H;
-  const mask = pickObject(colourChannels(), S.W, S.H, y * S.W + x, num('pickTol'), Math.round(N * 0.02));
+  if ($('#pickBy').value === 'ai' && !e.shiftKey) { aiPickAt(x, y, 6 * s); return; }
+  const N = S.W * S.H, seed = y * S.W + x, hole = Math.round(N * 0.02);
+  let mask, found = 1;
+  if (e.shiftKey) ({ mask, found } = pickSimilar(colourChannels(), S.W, S.H, seed, num('pickTol'), hole));
+  else mask = pickObject(colourChannels(), S.W, S.H, seed, num('pickTol'), hole);
   pushUndo();
   let n = 0;
   for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
   afterEdit();
-  $('#pickStatus').textContent = `Moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}. Ctrl+Z to undo.`;
+  $('#pickStatus').textContent = (found > 1 ? `Picked ${found} matching objects: moved ` : 'Moved ') +
+    `${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}.` +
+    (e.shiftKey ? '' : ' Shift-click to pick every object of this colour.') + ' Ctrl+Z to undo.';
 }
 
 /** AI pick: Segment Anything outlines, largest first; clicking the same spot again steps to the next smaller one. */
 const aiPick = { x: -1e9, y: -1e9, idx: 0, masks: null, busy: false };
+/** Ask Segment Anything for outlines of the object at these points, with download/progress UI. */
+async function samOutlines(points) {
+  if (aiPick.busy) return null;
+  if (!segmentLoaded() && !(await askModels({ force: true }))) {
+    $('#pickStatus').textContent = 'AI outline needs the Segment Anything model (40 MB). Pick by colour works without it.';
+    return null;
+  }
+  aiPick.busy = true;
+  const files = new Map();
+  busy.show('Loading Segment Anything…', 'First use downloads the model (cached afterwards).', null);
+  try {
+    return await outlinesFor(S.rgba, S.W, S.H, S.imageKey, points, (e) => {
+      if (e.status === 'progress' && e.total) {
+        const m = downloadMeter(files, e);
+        busy.show('Downloading Segment Anything…', m.text, m.loaded / m.total);
+      } else if (e.status === 'analysing') {
+        busy.show('Analysing the picture for outlines…', 'Only needed once per picture.', null);
+      }
+    });
+  } catch (err) {
+    console.error(err);
+    $('#pickStatus').textContent = 'AI outline is not available here (' + (err.message || err) + '). Pick by colour still works.';
+    return null;
+  } finally {
+    busy.hide();
+    aiPick.busy = false;
+  }
+}
+
 async function aiPickAt(x, y, near) {
   if (aiPick.busy) return;
   const N = S.W * S.H;
@@ -701,29 +775,9 @@ async function aiPickAt(x, y, near) {
     undo();
     aiPick.idx = (aiPick.idx + 1) % aiPick.masks.length;
   } else {
-    aiPick.busy = true;
-    const files = new Map();
-    busy.show('Loading Segment Anything…', 'First use downloads the model (cached afterwards).', null);
-    try {
-      const res = await outlinesAt(S.rgba, S.W, S.H, S.imageKey, x, y, (e) => {
-        if (e.status === 'progress' && e.total) {
-          files.set(e.file, e);
-          let loaded = 0, total = 0;
-          for (const f of files.values()) { loaded += f.loaded; total += f.total; }
-          busy.show('Downloading Segment Anything…', `${(loaded / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`, loaded / total);
-        } else if (e.status === 'analysing') {
-          busy.show('Analysing the picture for outlines…', 'Only needed once per picture.', null);
-        }
-      });
-      Object.assign(aiPick, { x, y, idx: 0, masks: res.masks });
-    } catch (err) {
-      console.error(err);
-      $('#pickStatus').textContent = 'AI outline is not available here (' + (err.message || err) + '). Pick by colour still works.';
-      return;
-    } finally {
-      busy.hide();
-      aiPick.busy = false;
-    }
+    const res = await samOutlines([[x, y]]);
+    if (!res) return;
+    Object.assign(aiPick, { x, y, idx: 0, masks: res.masks });
     if (!aiPick.masks.length) { $('#pickStatus').textContent = 'No outline found there.'; return; }
   }
   const mask = aiPick.masks[aiPick.idx];
@@ -734,6 +788,102 @@ async function aiPickAt(x, y, near) {
   const k = aiPick.masks.length;
   $('#pickStatus').textContent = `AI outline ${aiPick.idx + 1} of ${k}: moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}.` +
     (k > 1 ? ' Click the same spot again for a ' + (aiPick.idx + 1 < k ? 'smaller' : 'larger') + ' outline.' : '') + ' Ctrl+Z to undo.';
+}
+
+// ── Drag to pick: every object the stroke passes over goes onto the selected layer ──
+// A click (no movement) is an ordinary pick. Colour: each object is grown as the pointer
+// reaches it, shown live. AI outline: the stroke's points become one Segment Anything prompt.
+const pickDrag = { down: false, moved: false, startEv: null, last: null, acc: null, grow: null, objects: 0, pts: [], raf: 0 };
+
+function toImage(cx, cy) {
+  const { r, s } = viewScale();
+  const x = Math.floor((cx - r.left) * s), y = Math.floor((cy - r.top) * s);
+  return x < 0 || y < 0 || x >= S.W || y >= S.H ? null : { x, y };
+}
+
+function trail(cx, cy, reset) {
+  const svg = $('#pickTrail'), line = svg.firstElementChild;
+  const vp = $('#viewport').getBoundingClientRect();
+  if (reset) line.setAttribute('points', '');
+  line.setAttribute('points', `${line.getAttribute('points') || ''} ${cx - vp.left},${cy - vp.top}`.trim());
+  svg.classList.toggle('hidden', !cx && !cy);
+}
+
+function pickDragStart(e) {
+  Object.assign(pickDrag, { down: true, moved: false, startEv: e, last: { x: e.clientX, y: e.clientY }, acc: null, objects: 0, pts: [], skipped: false });
+  $('#view').setPointerCapture(e.pointerId);
+}
+
+function pickDragMove(e) {
+  const d = pickDrag;
+  if (!d.down) return;
+  if (!d.moved) {
+    if (Math.hypot(e.clientX - d.startEv.clientX, e.clientY - d.startEv.clientY) < 5) return;
+    d.moved = true;
+    trail(d.startEv.clientX, d.startEv.clientY, true);
+    if ($('#pickBy').value !== 'ai') {
+      pushUndo();
+      d.acc = new Uint8Array(S.W * S.H);
+      d.grow = makeGrower(colourChannels(), S.W, S.H, Math.round(S.W * S.H * 0.15));
+    }
+    pickDragVisit(d.startEv.clientX, d.startEv.clientY);
+  }
+  // walk the segment in small steps so fast strokes don't skip objects
+  const steps = Math.max(1, Math.ceil(Math.hypot(e.clientX - d.last.x, e.clientY - d.last.y) / 3));
+  for (let k = 1; k <= steps; k++) pickDragVisit(d.last.x + (e.clientX - d.last.x) * k / steps, d.last.y + (e.clientY - d.last.y) * k / steps);
+  d.last = { x: e.clientX, y: e.clientY };
+  trail(e.clientX, e.clientY);
+}
+
+function pickDragVisit(cx, cy) {
+  const d = pickDrag, pt = toImage(cx, cy);
+  if (!pt) return;
+  if (!d.acc) { // AI: keep a point every ~20 screen px
+    const prev = d.pts[d.pts.length - 1];
+    if (!prev || Math.hypot(cx - prev.cx, cy - prev.cy) >= 20) d.pts.push({ ...pt, cx, cy });
+    return;
+  }
+  const p = pt.y * S.W + pt.x;
+  if (d.acc[p]) return;
+  const got = d.grow(p, num('pickTol'), d.acc);
+  if (got > 0) d.objects++; else if (got < 0) d.skipped = true;
+  d.raf ||= requestAnimationFrame(() => { // live preview, at most once a frame
+    d.raf = 0;
+    if (!d.acc) return;
+    for (let q = 0; q < d.acc.length; q++) if (d.acc[q]) S.overrides[q] = S.active;
+    S.gl.setOverrides(S.overrides); applyOverrides(); S.gl.setLabels(S.labels); render();
+  });
+}
+
+async function pickDragEnd() {
+  const d = pickDrag;
+  if (!d.down) return;
+  d.down = false;
+  $('#pickTrail').classList.add('hidden');
+  if (!d.moved) { pickAt(d.startEv); return; }
+  const N = S.W * S.H;
+  let mask = d.acc, what;
+  if (mask) {
+    fillHoles(mask, S.W, S.H, Math.round(N * 0.02));
+    what = `Picked ${d.objects} object${d.objects === 1 ? '' : 's'} along the stroke` + (d.skipped ? ' (skipped the large background it crossed)' : '');
+  } else {
+    // AI: points spread evenly along the stroke (the model takes a handful best)
+    const pts = d.pts.length <= 10 ? d.pts : Array.from({ length: 10 }, (_, k) => d.pts[Math.round(k * (d.pts.length - 1) / 9)]);
+    if (!pts.length) return;
+    const res = await samOutlines(pts.map((q) => [q.x, q.y]));
+    if (!res || !res.masks.length) { if (res) $('#pickStatus').textContent = 'No outline found along that stroke.'; return; }
+    let best = 0;
+    res.scores.forEach((sc, k) => { if (sc > res.scores[best]) best = k; });
+    mask = res.masks[best];
+    aiPick.masks = null;
+    pushUndo();
+    what = `AI outline from ${pts.length} points along the stroke`;
+  }
+  let n = 0;
+  for (let p = 0; p < N; p++) if (mask[p]) { S.overrides[p] = S.active; n++; }
+  d.acc = null;
+  afterEdit();
+  $('#pickStatus').textContent = `${what}: moved ${((n / N) * 100).toFixed(1)}% of the picture onto layer ${S.active + 1}. Ctrl+Z to undo.`;
 }
 
 function moveCursor(e) {
@@ -810,12 +960,21 @@ function init() {
   }
   bindOutputs();
 
+  // ask on the first visit; if allowed, fetch the depth model now so the first photo is quick
+  askModels().then((ok) => {
+    if (!ok) return;
+    const files = new Map();
+    preloadDepth((e) => {
+      if (e.status === 'progress' && e.total && !S.source) setStatus('Downloading the depth model… ' + downloadMeter(files, e).text);
+    }).then(() => { if (!S.source) setStatus('Depth model ready. Open a photo to start.', 'ok'); });
+  });
+
   // open / drop / paste
   $('#openBtn').onclick = () => $('#fileInput').click();
   $('#fileInput').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
   $('#loadDepthBtn').onclick = () => $('#depthInput').click();
   $('#depthInput').onchange = (e) => { loadDepthMap(e.target.files[0]); e.target.value = ''; };
-  $('#redoDepthBtn').onclick = () => runDepth();
+  $('#redoDepthBtn').onclick = () => runDepth(true);
   let dragDepth = 0;
   addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
   addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
@@ -851,13 +1010,31 @@ function init() {
   };
 
   // layers
-  $('#count').onchange = () => {
+  const setCount = (cuts) => {
     S.n = num('count');
     for (let p = 0; p < (S.overrides?.length ?? 0); p++) if (S.overrides[p] >= S.n) S.overrides[p] = S.n - 1;
     S.active = Math.min(S.active, S.n - 1);
     if (!S.depth) return;
     S.gl.setOverrides(S.overrides);
-    autoCuts(); relabel();
+    if (cuts) S.cuts = cuts.slice(); else autoCuts();
+    relabel();
+    showSuggestion();
+  };
+  $('#count').onchange = () => setCount();
+  $('#startFrom').onchange = () => {
+    const blank = $('#startFrom').value === 'blank';
+    $('#depthCuts').classList.toggle('hidden', blank);
+    $('#hist').classList.toggle('hidden', blank); // depth cuts don't apply when every object is picked by hand
+    if (blank) $('#suggest').classList.add('hidden'); else showSuggestion();
+    if (blank && S.brushMode !== 'pick') $('#brushMode button[data-mode="pick"]').click();
+    if (S.depth) relabel();
+    if (!blank) renderHist();
+  };
+  $('#suggestBtn').onclick = () => {
+    if (!S.suggest) return;
+    $('#count').value = S.suggest.n;
+    $('#count').dispatchEvent(new Event('input'));
+    setCount(S.suggest.cuts);
   };
   $('#autoBtn').onclick = () => { autoCuts(); relabel(); };
   $('#specks').onchange = $('#outline').onchange = $('#colour').onchange = $('#despeckle').onchange = $('#autoPick').onchange = $('#lift').onchange = $('#autoTol').onchange = $('#wholeObjects').onchange = () => S.depth && relabel();
@@ -918,14 +1095,14 @@ function init() {
   const view = $('#view');
   view.addEventListener('pointerdown', (e) => {
     if (S.view !== 'layers' || !S.depth || e.button !== 0) return;
-    if (S.brushMode === 'pick') { pickAt(e); return; }
+    if (S.brushMode === 'pick') { pickDragStart(e); return; }
     view.setPointerCapture(e.pointerId);
     pushUndo();
     brush.down = true; brush.last = null;
     paintTo(e);
   });
-  view.addEventListener('pointermove', (e) => { moveCursor(e); if (brush.down) paintTo(e); });
-  const endPaint = () => { if (!brush.down) return; brush.down = false; afterEdit(); };
+  view.addEventListener('pointermove', (e) => { moveCursor(e); if (brush.down) paintTo(e); pickDragMove(e); });
+  const endPaint = () => { pickDragEnd(); if (!brush.down) return; brush.down = false; afterEdit(); };
   view.addEventListener('pointerup', endPaint);
   view.addEventListener('pointercancel', endPaint);
   view.addEventListener('pointerleave', () => $('#brushCursor').classList.add('hidden'));
@@ -947,6 +1124,9 @@ function init() {
     card: { style: 'cumulative', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 4, border: 0, feather: 0, cutLine: false },
     // each sheet carries only its own pixels, like the Paper Whale sample; clear perspex shows the layers behind
     perspex: { style: 'exact', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 2, border: 0, feather: 0, cutLine: false },
+    // every sheet is the untouched picture from its depth forward: nothing cut out under the
+    // layer on top and nothing painted in, so the sheets stack like copies of the original
+    original: { style: 'cumulative', solidBack: true, fillHidden: false, cleanEdge: 0, bleed: 0, border: 0, feather: 0, cutLine: false },
   };
   $('#preset').onchange = () => {
     const p = PRESETS[$('#preset').value];

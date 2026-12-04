@@ -49,10 +49,22 @@
 
       <section>
         <h2>Layers</h2>
+        <label class="field" title="Depth: layers are cut automatically from how near things are. Blank: everything starts on the back layer and you pick each object onto the layer you want, in any order.">
+          <span>Start from</span>
+          <select id="startFrom">
+            <option value="depth" selected>Depth (automatic cuts)</option>
+            <option value="blank">Blank background (I'll pick each object)</option>
+          </select>
+        </label>
         <label class="field">
           <span>Number of layers <output id="countOut"></output></span>
           <input type="range" id="count" min="2" max="10" value="4">
         </label>
+        <div id="suggest" class="suggest hidden">
+          <p class="hint" id="suggestText"></p>
+          <button id="suggestBtn">Use suggested layers</button>
+        </div>
+        <div id="depthCuts">
         <button id="autoBtn" disabled>Auto-balance cut points</button>
         <label class="field">
           <span>Remove specks smaller than <output id="specksOut"></output></span>
@@ -78,6 +90,7 @@
         </label>
         <label class="check" title="Objects sitting on the back layer (clouds, a moon) move one layer forward onto their own sheet"><input type="checkbox" id="lift" checked> Lift objects off the back layer</label>
         <p class="hint">Drag the white handles on the depth histogram (below the image) to move where one layer ends and the next begins. Click a coloured band to select that layer.</p>
+        </div>
       </section>
 
       <section>
@@ -107,7 +120,7 @@
           <button id="clearEditsBtn" disabled>Clear all edits</button>
         </div>
         <p class="hint" id="pickStatus"></p>
-        <p class="hint">Select a layer on the right, then paint on the image to move pixels onto it — or use <b>Pick object</b> and click once to move a whole object. <kbd>[</kbd> <kbd>]</kbd> resize, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo, <kbd>1</kbd>–<kbd>9</kbd> pick layer.</p>
+        <p class="hint">Select a layer on the right, then paint on the image to move pixels onto it — or use <b>Pick object</b> and click once to move a whole object, or drag across several to take them all (<kbd>Shift</kbd>+click takes every object of that colour). <kbd>[</kbd> <kbd>]</kbd> resize, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo, <kbd>1</kbd>–<kbd>9</kbd> pick layer.</p>
       </section>
     </aside>
 
@@ -135,8 +148,23 @@
         </div>
         <canvas id="view" class="hidden"></canvas>
         <div id="brushCursor" class="hidden"></div>
+        <svg id="pickTrail" class="hidden"><polyline /></svg>
         <div id="preview3d" class="hidden"><div id="scene"></div></div>
         <div id="sheets" class="hidden"></div>
+        <dialog id="modelDialog" aria-labelledby="modelTitle">
+          <h2 id="modelTitle">Download the AI models?</h2>
+          <p>Diorama Slicer uses AI models that run <b>on your own device</b>. Your photos are never uploaded.</p>
+          <ul>
+            <li><b>Depth Anything V2 Small</b>: 27 MB (99 MB if your browser uses the graphics card). Cuts the layers automatically.</li>
+            <li><b>Segment Anything (SlimSAM)</b>: 40 MB, only downloaded if you use <i>Pick by: AI outline</i>.</li>
+          </ul>
+          <p class="hint">They download once from Hugging Face (the code from jsDelivr) and your browser keeps them for next time. Without them you can still load your own depth map, or start from a blank background and pick each object by colour.</p>
+          <label class="check"><input type="checkbox" id="modelRemember" checked> Remember my choice</label>
+          <div class="dlgButtons">
+            <button id="modelNo">Not now</button>
+            <button id="modelYes" class="primary">Download</button>
+          </div>
+        </dialog>
         <div id="busy" class="hidden">
           <div class="busybox">
             <div class="msg">Working…</div>
@@ -163,13 +191,14 @@
           <select id="preset">
             <option value="card">Card or foam board stack</option>
             <option value="perspex" selected>Clear perspex sheets (Diorama Viewer)</option>
+            <option value="original" title="Each layer is the original picture from that depth forward. The layer underneath keeps the picture where the layer on top sits: no cut-out, nothing painted in.">Original picture on every layer (no cut-outs)</option>
             <option value="custom" hidden>Custom</option>
           </select>
         </label>
         <label class="field">
           <span>Layer shape</span>
           <select id="style">
-            <option value="cumulative">Solid — includes everything in front (no holes, easier to cut)</option>
+            <option value="cumulative">Solid — includes everything in front (no cut-outs, easier to cut)</option>
             <option value="exact" selected>Exact — only this layer's pixels</option>
           </select>
         </label>

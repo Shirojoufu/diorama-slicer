@@ -2,12 +2,16 @@
 // The model (~25–100 MB) is downloaded once from the Hugging Face hub and cached by the browser.
 // Images are processed locally; nothing is uploaded.
 
-const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+// Exact versions are pinned so the code and weights that run are the ones this app was tested
+// with; a later change upstream can't alter (or break) what visitors download.
+const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
 const MODEL = 'onnx-community/depth-anything-v2-small';
+const REVISION = '4472b7362082ad9968fee890ca0f1e5aca36b93d';
 const MODEL_INPUT_MAX = 1024; // the model itself works at ~518 px; no need to send more
 
 let lib = null;
 let current = null;          // { pipe, label }
+let loading = null;          // promise while the model is being downloaded ahead of time
 let progressSink = null;
 
 // Only offer WebGPU when the browser can actually hand out an adapter. A failed WebGPU
@@ -32,11 +36,24 @@ async function attempts() {
 async function loadPipe(a) {
   lib ??= await import(TRANSFORMERS_URL);
   const pipe = await lib.pipeline('depth-estimation', MODEL, {
+    revision: REVISION,
     device: a.device,
     dtype: a.dtype,
     progress_callback: (e) => progressSink?.(e),
   });
   return { pipe, label: a.label };
+}
+
+/** Download the model ahead of time (after the visitor agrees), so the first photo is quick. */
+export function preloadDepth(onProgress) {
+  if (current || loading) return loading ?? Promise.resolve();
+  progressSink = onProgress;
+  loading = (async () => {
+    for (const a of await attempts()) {
+      try { current = await loadPipe(a); return; } catch (err) { console.warn('Depth preload failed', a.label, err); }
+    }
+  })().finally(() => { loading = null; });
+  return loading;
 }
 
 function toBlobURL(canvas) {
@@ -54,6 +71,8 @@ function toBlobURL(canvas) {
  *          data normalised to 0..1 where 1 = nearest to the camera.
  */
 export async function estimateDepth(canvas, onProgress) {
+  progressSink = onProgress;
+  if (loading) await loading; // a preload is under way: let it finish, reporting progress here
   progressSink = onProgress;
   const url = await toBlobURL(canvas);
   try {

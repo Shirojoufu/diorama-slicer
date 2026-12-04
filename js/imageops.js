@@ -134,6 +134,59 @@ export function kmeansCuts(hist, n) {
 }
 
 /** Keep cut points strictly increasing and inside (0,1). */
+/**
+ * Suggest how many layers a picture really has. Starts from `maxK` fine depth slices and
+ * keeps merging the two neighbouring slices that look most alike until every remaining
+ * pair is clearly different, either by a depth gap or by holding different colours.
+ * A dark background whose depth drifts slightly comes back as one layer, not three.
+ * @param {Float32Array} depth 0..1 per pixel
+ * @param {Uint8ClampedArray} rgba picture, same size
+ * @returns {{n: number, cuts: number[]}}
+ */
+export function suggestLayers(depth, rgba, { maxK = 8, minN = 2, maxN = 10 } = {}) {
+  const N = depth.length, B = 256;
+  const hist = new Uint32Array(B);
+  for (let p = 0; p < N; p++) hist[Math.min(B - 1, (depth[p] * B) | 0)]++;
+  const fine = kmeansCuts(hist, maxK);
+  // per-slice statistics: depth sums and a coarse 8×8×8 colour histogram
+  const slices = Array.from({ length: maxK }, () => ({ n: 0, s: 0, s2: 0, col: new Float64Array(512) }));
+  for (let p = 0; p < N; p++) {
+    const d = depth[p];
+    let L = 0;
+    while (L < fine.length && d >= fine[L]) L++;
+    const sl = slices[L], i = p * 4;
+    sl.n++; sl.s += d; sl.s2 += d * d;
+    sl.col[((rgba[i] >> 5) << 6) | ((rgba[i + 1] >> 5) << 3) | (rgba[i + 2] >> 5)]++;
+  }
+  let groups = slices.map((s, k) => ({ ...s, hi: k < fine.length ? fine[k] : 1 })).filter((s) => s.n);
+  const stats = (g) => { const m = g.s / g.n; return { m, sd: Math.sqrt(Math.max(0, g.s2 / g.n - m * m)) }; };
+  // how alike two neighbouring slices are: 1 = same stuff, 0 = clearly different
+  const alike = (a, b) => {
+    let overlap = 0; // Bhattacharyya coefficient of the colour histograms
+    for (let c = 0; c < 512; c++) if (a.col[c] && b.col[c]) overlap += Math.sqrt((a.col[c] / a.n) * (b.col[c] / b.n));
+    const A = stats(a), Bs = stats(b);
+    const sep = Math.abs(Bs.m - A.m) / (A.sd + Bs.sd + 1e-3); // ~1.7 for an even ramp cut in two
+    const gap = Math.min(1, Math.max(0, (sep - 1.5) / 2)); // 0 at a smooth ramp, 1 at a clear gap
+    const tiny = Math.min(a.n, b.n) < N * 0.01 ? 0.3 : 0; // a sliver is rarely a layer of its own
+    return overlap * (1 - gap) + tiny;
+  };
+  const merge = (a, b) => {
+    const col = new Float64Array(512);
+    for (let c = 0; c < 512; c++) col[c] = a.col[c] + b.col[c];
+    return { n: a.n + b.n, s: a.s + b.s, s2: a.s2 + b.s2, col, hi: b.hi };
+  };
+  for (;;) {
+    let best = -1, bv = -1;
+    for (let k = 0; k + 1 < groups.length; k++) { const v = alike(groups[k], groups[k + 1]); if (v > bv) { bv = v; best = k; } }
+    const tooMany = groups.length > maxN;
+    if (best < 0 || groups.length <= minN || (bv < 0.6 && !tooMany)) break;
+    groups.splice(best, 2, merge(groups[best], groups[best + 1]));
+  }
+  const n = Math.max(minN, groups.length);
+  const cuts = groups.length >= minN ? groups.slice(0, -1).map((g) => g.hi) : kmeansCuts(hist, n);
+  return { n, cuts: fixCuts(cuts) };
+}
+
 export function fixCuts(cuts, gap = 0.004) {
   const out = cuts.slice();
   for (let i = 0; i < out.length; i++) {
@@ -349,9 +402,17 @@ export function pickObject(col, W, H, seed, tol, holeMax) {
       r += col[0][q]; g += col[1][q]; b += col[2][q]; cnt++;
     }
   }
-  // fill holes: flood the outside from the border; leftover small pockets are holes
-  const outside = new Uint8Array(N);
-  head = tail = 0;
+  fillHoles(mask, W, H, holeMax);
+  return mask;
+}
+
+/**
+ * Fill enclosed pockets of up to `holeMax` pixels inside `mask` (in place): flood the
+ * outside from the picture border; whatever unmasked area is left over is a hole.
+ */
+export function fillHoles(mask, W, H, holeMax) {
+  const N = W * H, queue = new Int32Array(N), outside = new Uint8Array(N);
+  let head = 0, tail = 0;
   for (let p = 0; p < N; p++) {
     const x = p % W, y = (p / W) | 0;
     if ((x === 0 || y === 0 || x === W - 1 || y === H - 1) && !mask[p]) { outside[p] = 1; queue[tail++] = p; }
@@ -361,18 +422,108 @@ export function pickObject(col, W, H, seed, tol, holeMax) {
     const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
     for (const q of nb) if (q >= 0 && !mask[q] && !outside[q]) { outside[q] = 1; queue[tail++] = q; }
   }
-  const seen = new Uint8Array(N);
+  const seen = outside; // reuse: pockets are marked as they're visited
   for (let s = 0; s < N; s++) {
-    if (mask[s] || outside[s] || seen[s]) continue;
+    if (mask[s] || seen[s]) continue;
     head = tail = 0; queue[tail++] = s; seen[s] = 1;
     while (head < tail) {
       const p = queue[head++], x = p % W;
       const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
-      for (const q of nb) if (q >= 0 && !mask[q] && !outside[q] && !seen[q]) { seen[q] = 1; queue[tail++] = q; }
+      for (const q of nb) if (q >= 0 && !mask[q] && !seen[q]) { seen[q] = 1; queue[tail++] = q; }
     }
     if (tail <= holeMax) for (let i = 0; i < tail; i++) mask[queue[i]] = 1;
   }
   return mask;
+}
+
+/**
+ * For drag-picking: returns grow(seed, tol, into), which grows the object under `seed` by
+ * colour (same rule as pickObject) and marks it in `into`. Cost is proportional to the
+ * object's size, so it can run on every pointer move; call fillHoles once at the end.
+ * A region that grows past `maxArea` is background the stroke crossed on its way between
+ * objects: it is undone, remembered, and never grown again (returns -1).
+ * @returns {(seed: number, tol: number, into: Uint8Array) => number} pixels newly marked
+ */
+export function makeGrower(col, W, H, maxArea = Infinity) {
+  const N = W * H, stamp = new Uint32Array(N), queue = new Int32Array(N), skip = new Uint8Array(N);
+  const fresh = new Int32Array(N);
+  let gen = 0;
+  return (seed, tol, into) => {
+    if (skip[seed]) return -1;
+    gen++;
+    const t2 = tol * tol;
+    let r = col[0][seed], g = col[1][seed], b = col[2][seed], cnt = 1, head = 0, tail = 0, added = 0;
+    queue[tail++] = seed; stamp[seed] = gen;
+    if (!into[seed]) { into[seed] = 1; fresh[added++] = seed; }
+    while (head < tail) {
+      if (tail > maxArea) {
+        for (let i = 0; i < added; i++) into[fresh[i]] = 0;
+        for (let i = 0; i < tail; i++) skip[queue[i]] = 1;
+        return -1;
+      }
+      const p = queue[head++], x = p % W;
+      const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+      for (const q of nb) {
+        if (q < 0 || stamp[q] === gen) continue;
+        const k = 1 / cnt;
+        const dr = col[0][q] - r * k, dg = col[1][q] - g * k, db = col[2][q] - b * k;
+        if (dr * dr + dg * dg + db * db > t2) continue;
+        stamp[q] = gen; queue[tail++] = q;
+        if (!into[q]) { into[q] = 1; fresh[added++] = q; }
+        r += col[0][q]; g += col[1][q]; b += col[2][q]; cnt++;
+      }
+    }
+    return added;
+  };
+}
+
+/**
+ * Pick the clicked object and every other object of the same colour anywhere in the
+ * picture (all the clouds, all the stars…). Each match is grown with pickObject so it
+ * gets a clean outline and its holes filled, exactly as if it had been clicked.
+ */
+export function pickSimilar(col, W, H, seed, tol, holeMax) {
+  const N = W * H, mask = pickObject(col, W, H, seed, tol, holeMax);
+  // which picture edges a mask touches (bit 1 left, 2 right, 4 top, 8 bottom)
+  const edges = (m) => {
+    let e = 0;
+    for (let y = 0; y < H; y++) { if (m[y * W]) e |= 1; if (m[y * W + W - 1]) e |= 2; }
+    for (let x = 0; x < W; x++) { if (m[x]) e |= 4; if (m[N - W + x]) e |= 8; }
+    return e;
+  };
+  const kind = edges(mask);
+  let r = 0, g = 0, b = 0, A = 0;
+  for (let p = 0; p < N; p++) if (mask[p]) { r += col[0][p]; g += col[1][p]; b += col[2][p]; A++; }
+  r /= A; g /= A; b /= A;
+  const near = (p) => { const dr = col[0][p] - r, dg = col[1][p] - g, db = col[2][p] - b; return dr * dr + dg * dg + db * db; };
+  const t2 = (tol * 0.6) ** 2; // stricter than the grow, so only real look-alikes start a match
+  const minArea = Math.max(25, Math.round(A * 0.03));
+  const seen = new Uint8Array(N), queue = new Int32Array(N);
+  let found = 1;
+  for (let s = 0; s < N && found < 200; s++) {
+    if (mask[s] || seen[s] || near(s) > t2) continue;
+    // connected patch of look-alike pixels; keep it if it's object-sized
+    let head = 0, tail = 0, best = s, bd = Infinity;
+    queue[tail++] = s; seen[s] = 1;
+    while (head < tail) {
+      const p = queue[head++], x = p % W, d = near(p);
+      if (d < bd) { bd = d; best = p; }
+      const nb = [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, p >= W ? p - W : -1, p < N - W ? p + W : -1];
+      for (const q of nb) if (q >= 0 && !seen[q] && !mask[q] && near(q) <= t2) { seen[q] = 1; queue[tail++] = q; }
+    }
+    if (tail < minArea) continue;
+    const m = pickObject(col, W, H, best, tol, holeMax);
+    let area = 0;
+    for (let p = 0; p < N; p++) if (m[p]) { area++; seen[p] = 1; }
+    // a look-alike must be the same kind of thing: not far bigger than the one clicked
+    // (that's background it leaked into), and floating if the clicked one floats, or
+    // reaching the same picture edges if the clicked one is a band running off the edge
+    const e = edges(m);
+    if (area > A * 4 + 100 || (kind === 0 ? e !== 0 : (e & kind) === 0)) continue;
+    for (let p = 0; p < N; p++) if (m[p]) mask[p] = 1;
+    found++;
+  }
+  return { mask, found };
 }
 
 /**
