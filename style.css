@@ -198,3 +198,8 @@ body.simple .adv { display: none !important; }
 header .modeSwitch { margin-right: 10px; }
 header .modeSwitch button { padding: 5px 12px; font-size: 13px; }
 header .modeSwitch button.on { background: var(--accent-2); color: #fff; }
+.panel h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); margin: 16px 0 6px; font-weight: 600; }
+#layerList .sheetName { display: block; width: 100%; margin: 3px 0 1px; padding: 2px 6px; font: inherit; font-size: 12.5px; color: var(--text); background: transparent; border: 1px solid transparent; border-radius: 4px; }
+#layerList .sheetName:hover, #layerList .sheetName:focus { border-color: var(--line); background: var(--bg); outline: none; }
+#layerList .sheetName::placeholder { color: #5d6472; }
+#drop button { margin: 4px 4px 0; }

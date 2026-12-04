@@ -17,7 +17,8 @@
     </div>
     <a class="helpLink" href="guide.html" target="_blank" rel="noopener">How to use</a>
     <button id="openBtn" class="primary">Open photo…</button>
-    <input type="file" id="fileInput" accept="image/*" hidden>
+    <input type="file" id="fileInput" accept="image/*,.diorama" hidden>
+    <input type="file" id="projectInput" accept=".diorama" hidden>
     <input type="file" id="depthInput" accept="image/*" hidden>
   </header>
 
@@ -149,6 +150,7 @@
             <p class="big">Drop a photo here</p>
             <p>or click <b>Open photo…</b>, or paste with <kbd>Ctrl</kbd>+<kbd>V</kbd></p>
             <p class="hint">Photos with a clear foreground, middle and background work best.</p>
+            <p><button id="exampleBtn">Try an example: the Paper Whale</button> <button id="openProjectBtn" title="Carry on with a project you saved earlier (.diorama file)">Open a saved project…</button></p>
           </div>
         </div>
         <canvas id="view" class="hidden"></canvas>
@@ -258,7 +260,28 @@
         <label class="check adv"><input type="checkbox" id="cutLine"> Draw a cut line around each layer</label>
         <div class="col">
           <button id="zipBtn" class="primary" disabled>Download all layers (.zip)</button>
+          <button id="viewerBtn" disabled title="Opens Diorama Viewer in a new tab with these layers already loaded">Open in Diorama Viewer</button>
           <button class="adv" id="depthBtn" disabled>Download depth map</button>
+        </div>
+        <h3 class="sub">For printing and cutting</h3>
+        <label class="field" title="The size each sheet is printed at. Every sheet gets its own page, at exactly the same size, with marks to line them up.">
+          <span>Print size</span>
+          <select id="printSize">
+            <option value="a4" selected>A4 page (210 × 297 mm)</option>
+            <option value="a5">A5 page (148 × 210 mm)</option>
+            <option value="letter">US Letter (8.5 × 11 in)</option>
+            <option value="5x7">5 × 7 in frame</option>
+            <option value="8x10">8 × 10 in frame</option>
+            <option value="a3">A3 page (297 × 420 mm)</option>
+          </select>
+        </label>
+        <div class="col">
+          <button id="pdfBtn" disabled title="One page per sheet, back to front, same size on every page, with corner marks for lining them up">Printable PDF</button>
+          <button id="cutBtn" disabled title="SVG outlines of every sheet, at the print size, for a Cricut, Silhouette or laser cutter">Cutting files (SVG)</button>
+        </div>
+        <h3 class="sub">Project</h3>
+        <div class="col">
+          <button id="saveBtn" disabled title="Save everything (picture, layers, picks, touch-ups, settings) in one file to carry on later">Save project…</button>
         </div>
         <p class="hint">Every layer is exported at the same size so they line up. Print them all at the same scale, cut along the edges, and stack them back to front with foam-board spacers.</p>
       </section>

@@ -71,3 +71,33 @@ export function makeZip(files) {
 
   return new Blob([...parts, ...central, end], { type: 'application/zip' });
 }
+
+/**
+ * Read a ZIP made by makeZip (stored entries only — that's all this app writes).
+ * @param {ArrayBuffer} buf
+ * @returns {Map<string, Uint8Array>}
+ */
+export function readZip(buf) {
+  const v = new DataView(buf), u8 = new Uint8Array(buf), dec = new TextDecoder();
+  // the central directory is the reliable index: find its end record from the back
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--) {
+    if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('not a ZIP file');
+  const count = v.getUint16(eocd + 10, true);
+  let p = v.getUint32(eocd + 16, true);
+  const files = new Map();
+  for (let k = 0; k < count; k++) {
+    if (v.getUint32(p, true) !== 0x02014b50) throw new Error('damaged ZIP directory');
+    const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true);
+    const nameLen = v.getUint16(p + 28, true), extraLen = v.getUint16(p + 30, true), commentLen = v.getUint16(p + 32, true);
+    const local = v.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nameLen));
+    if (method !== 0) throw new Error(`"${name}" is compressed; only files saved by this app can be opened`);
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    files.set(name, u8.slice(start, start + size));
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return files;
+}

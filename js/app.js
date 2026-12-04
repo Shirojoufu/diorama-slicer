@@ -4,7 +4,7 @@ import {
 } from './imageops.js';
 import { estimateDepth, preloadDepth } from './depth.js';
 import { askModels } from './consent.js';
-import { makeZip } from './zip.js';
+import { makeZip, readZip } from './zip.js';
 import { GLView } from './gl.js';
 import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
@@ -49,6 +49,9 @@ const layerColors = (n) => Array.from({ length: n }, (_, i) =>
 const css = ([r, g, b]) => `rgb(${r},${g},${b})`;
 const layerTag = (i) => (i === 0 ? 'back' : i === S.n - 1 ? 'front' : '');
 const pad = (i) => String(i).padStart(2, '0');
+/** The name the person gave a sheet ("clouds", "whale"), or '' */
+const sheetName = (i) => (S.names?.[i] ?? '').trim();
+const slug = (t) => t.toLowerCase().normalize('NFKD').replace(/[^\w]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 
 function downloadBlob(blob, filename) {
   const a = document.createElement('a');
@@ -89,6 +92,7 @@ function setStatus(text, cls = '') {
 
 // ───────────────────────── loading ─────────────────────────
 async function openFile(file) {
+  if (file && file.name?.toLowerCase().endsWith(PROJECT_EXT)) return openProject(file);
   if (!file || !file.type.startsWith('image/')) return;
   try {
     busy.show('Opening photo…');
@@ -102,11 +106,12 @@ async function openFile(file) {
   S.depthSrc = null;
   S.overrides = null;
   S.touch = null;
+  S.names = [];
   S.undo = [];
   S.active = 0;
   setupWorking();
   $('#drop').classList.add('hidden');
-  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn').forEach((b) => (b.disabled = false));
+  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => b && (b.disabled = false));
   setView(S.view === '3d' ? 'layers' : S.view);
   await runDepth();
 }
@@ -384,8 +389,23 @@ function renderLayerList() {
     li.innerHTML = `
       <span class="swatch" style="background:${css(cols[i])}"></span>
       <span class="lname">Layer ${i + 1}${tag ? ' · ' + tag : ''}
+        <input class="sheetName" placeholder="Name this sheet" maxlength="40" title="Used in the file name, e.g. 03-whale.png">
         <small>${((S.counts[i] / total) * 100).toFixed(1)}% of picture</small></span>
       <button title="Download this layer as PNG">PNG</button>`;
+    const nm = li.querySelector('.sheetName');
+    nm.value = sheetName(i);
+    li.dataset.i = i;
+    nm.onclick = (e) => {
+      e.stopPropagation();
+      if (S.active === i) return;
+      selectLayer(i); // re-renders the list: focus the new box
+      $(`#layerList li[data-i="${i}"] .sheetName`)?.focus();
+    };
+    nm.onchange = () => {
+      S.names ??= [];
+      S.names[i] = nm.value.trim();
+      if (S.view === 'sheets') buildSheets();
+    };
     li.onclick = () => selectLayer(i);
     li.querySelector('button').onclick = (e) => { e.stopPropagation(); downloadLayer(i); };
     ul.appendChild(li);
@@ -571,7 +591,7 @@ async function getLayers(label = 'Building layers…') {
 }
 
 // short names that sort back → front, e.g. 01-back.png … 05-front.png (Diorama Viewer stacks by name)
-const layerFileName = (i) => `${pad(i + 1)}-${layerTag(i) || 'middle'}.png`;
+const layerFileName = (i, ext = 'png') => `${pad(i + 1)}-${slug(sheetName(i)) || layerTag(i) || 'middle'}.${ext}`;
 
 async function downloadLayer(i) {
   const layers = await getLayers();
@@ -615,6 +635,103 @@ async function downloadZip() {
   files.push({ name: 'HOW-TO-BUILD.txt', data: new TextEncoder().encode(notes) });
   downloadBlob(makeZip(files), `${S.name}_diorama_layers.zip`);
   busy.hide();
+}
+
+// ───────────────────────── save / open a project ─────────────────────────
+// A .diorama file is a ZIP (stored) holding the original picture, the depth result, every
+// brush/pick edit, every touch-up, sheet names and all settings, so work can be picked up
+// later without re-running the model. Format version 1.
+const PROJECT_EXT = '.diorama';
+const settingEls = () => $$('aside input:not([type=file]):not(.sheetName), aside select');
+
+const bytesOf = (typed) => new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+
+async function saveProject() {
+  if (!S.source) return;
+  busy.show('Saving project…');
+  await nextFrame();
+  try {
+    const c = document.createElement('canvas');
+    c.width = S.source.width; c.height = S.source.height;
+    c.getContext('2d').drawImage(S.source, 0, 0);
+    const picture = new Uint8Array(await (await toPng(c)).arrayBuffer());
+    const settings = {};
+    for (const el of settingEls()) if (el.id) settings[el.id] = el.type === 'checkbox' ? el.checked : el.value;
+    const meta = {
+      app: 'diorama-slicer', version: 1, name: S.name, W: S.W, H: S.H, n: S.n, cuts: S.cuts, active: S.active,
+      names: S.names ?? [], depth: S.depthSrc ? { w: S.depthSrc.w, h: S.depthSrc.h, label: S.depthSrc.label } : null,
+      touch: (S.touch ?? []).map((t) => !!t), settings,
+      ui: document.body.classList.contains('simple') ? 'simple' : 'advanced',
+    };
+    const files = [
+      { name: 'project.json', data: new TextEncoder().encode(JSON.stringify(meta, null, 1)) },
+      { name: 'picture.png', data: picture },
+    ];
+    if (S.depthSrc) files.push({ name: 'depth.f32', data: bytesOf(S.depthSrc.data) });
+    if (S.overrides) files.push({ name: 'edits.i8', data: bytesOf(S.overrides) });
+    (S.touch ?? []).forEach((t, i) => { if (t) files.push({ name: `touch-${i}.u8`, data: t }); });
+    downloadBlob(makeZip(files), `${S.name}${PROJECT_EXT}`);
+    setStatus(`Saved “${S.name}${PROJECT_EXT}”. Open it later to carry on where you left off.`, 'ok');
+  } finally {
+    busy.hide();
+  }
+}
+
+async function openProject(file) {
+  busy.show('Opening project…');
+  try {
+    const zip = readZip(await file.arrayBuffer());
+    const meta = JSON.parse(new TextDecoder().decode(zip.get('project.json') ?? new Uint8Array()));
+    if (meta.app !== 'diorama-slicer') throw new Error('this is not a Diorama Slicer project');
+    // settings first: they decide the working resolution and how layers are cut and exported
+    for (const [id, v] of Object.entries(meta.settings ?? {})) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+      el.dispatchEvent(new Event('input'));
+    }
+    if (meta.ui) setUiMode(meta.ui);
+    S.source = await createImageBitmap(new Blob([zip.get('picture.png')], { type: 'image/png' }));
+    S.name = meta.name || file.name.replace(/\.[^.]+$/, '');
+    S.overrides = null; S.touch = null; S.undo = []; S.depthSrc = null;
+    S.names = meta.names ?? [];
+    setupWorking();
+    const N = S.W * S.H, same = meta.W === S.W && meta.H === S.H;
+    const ed = zip.get('edits.i8');
+    if (ed) {
+      const o = new Int8Array(ed.buffer, ed.byteOffset, ed.byteLength).slice();
+      S.overrides = same ? o : resampleNearest(o, meta.W, meta.H, S.W, S.H, Int8Array);
+    }
+    if (!S.overrides || S.overrides.length !== N) S.overrides = new Int8Array(N).fill(-1);
+    S.touch = (meta.touch ?? []).map((has, i) => {
+      const t = has && zip.get(`touch-${i}.u8`);
+      return t ? (same ? t : resampleNearest(t, meta.W, meta.H, S.W, S.H, Uint8Array)) : null;
+    });
+    S.gl.setOverrides(S.overrides);
+    const dz = zip.get('depth.f32');
+    S.depthSrc = dz && meta.depth
+      ? { data: new Float32Array(dz.buffer.slice(dz.byteOffset, dz.byteOffset + dz.byteLength)), w: meta.depth.w, h: meta.depth.h, label: meta.depth.label }
+      : { data: new Float32Array([0]), w: 1, h: 1, label: 'none' };
+    S.n = meta.n ?? num('count');
+    S.active = Math.min(meta.active ?? 0, S.n - 1);
+    prepareDepth();
+    S.cuts = meta.cuts?.length === S.n - 1 ? meta.cuts : kmeansCuts(S.hist, S.n);
+    $('#drop').classList.add('hidden');
+    $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => b && (b.disabled = false));
+    const blank = $('#startFrom').value === 'blank';
+    $('#depthCuts').classList.toggle('hidden', blank);
+    $('#hist').classList.toggle('hidden', blank);
+    setView(S.view === '3d' ? 'layers' : S.view);
+    relabel();
+    showSuggestion();
+    updateEditButtons();
+    setStatus(`Opened project “${S.name}”.`, 'ok');
+  } catch (err) {
+    console.error(err);
+    setStatus('Could not open that project: ' + (err.message || err), 'warn');
+  } finally {
+    busy.hide();
+  }
 }
 
 // ───────────────────────── 3D preview ─────────────────────────
@@ -1333,6 +1450,16 @@ function init() {
   // open / drop / paste
   $('#openBtn').onclick = () => $('#fileInput').click();
   $('#fileInput').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
+  $('#openProjectBtn').onclick = () => $('#projectInput').click();
+  $('#projectInput').onchange = (e) => { if (e.target.files[0]) openProject(e.target.files[0]); e.target.value = ''; };
+  $('#saveBtn').onclick = saveProject;
+  $('#exampleBtn').onclick = async () => {
+    busy.show('Loading the example…');
+    try {
+      const blob = await (await fetch('samples/paper-whale.webp')).blob();
+      await openFile(new File([blob], 'paper-whale.webp', { type: 'image/webp' }));
+    } catch (err) { busy.hide(); setStatus('Could not load the example: ' + err.message, 'warn'); }
+  };
   $('#loadDepthBtn').onclick = () => $('#depthInput').click();
   $('#depthInput').onchange = (e) => { loadDepthMap(e.target.files[0]); e.target.value = ''; };
   $('#redoDepthBtn').onclick = () => runDepth(true);
@@ -1342,7 +1469,7 @@ function init() {
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault(); dragDepth = 0; document.body.classList.remove('dragging');
-    const f = [...e.dataTransfer.files].find((f) => f.type.startsWith('image/'));
+    const f = [...e.dataTransfer.files].find((f) => f.type.startsWith('image/') || f.name.toLowerCase().endsWith(PROJECT_EXT));
     if (f) openFile(f);
   });
   addEventListener('paste', (e) => {
