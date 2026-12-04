@@ -7,6 +7,7 @@ import { askModels } from './consent.js';
 import { makeZip, readZip } from './zip.js';
 import { GLView } from './gl.js';
 import { Zoom } from './zoom.js';
+import { History } from './undo.js';
 import { layout, traceOutlines, sheetSvg, makePdf } from './print.js';
 import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
@@ -31,7 +32,7 @@ const S = {
   labels: null,           // base + brush overrides
   overrides: null,        // Int8Array, -1 = no override
   counts: [],
-  undo: [],
+  history: new History(25),  // undo history for brush/pick edits (keeps only what changed)
   active: 0,
   view: 'layers',
   brushMode: 'paint',
@@ -114,7 +115,7 @@ async function openFile(file) {
   S.overrides = null;
   S.touch = null;
   S.names = [];
-  S.undo = [];
+  S.history.clear();
   S.active = 0;
   setupWorking();
   $('#drop').classList.add('hidden');
@@ -146,7 +147,7 @@ function setupWorking() {
   if (S.overrides && (S.W !== W || S.H !== H)) S.overrides = resampleNearest(S.overrides, S.W, S.H, W, H, Int8Array);
   if (S.touch && (S.W !== W || S.H !== H)) S.touch = S.touch.map((t) => t && resampleNearest(t, S.W, S.H, W, H, Uint8Array));
   if (!S.overrides) S.overrides = new Int8Array(W * H).fill(-1);
-  if (S.W !== W || S.H !== H) S.undo = [];
+  if (S.W !== W || S.H !== H) S.history.clear();
 
   if (S.W !== W || S.H !== H) S.zoom?.reset();
   S.W = W; S.H = H;
@@ -797,7 +798,7 @@ async function openProject(file) {
     if (meta.ui) setUiMode(meta.ui);
     S.source = await createImageBitmap(new Blob([zip.get('picture.png')], { type: 'image/png' }));
     S.name = meta.name || file.name.replace(/\.[^.]+$/, '');
-    S.overrides = null; S.touch = null; S.undo = []; S.depthSrc = null;
+    S.overrides = null; S.touch = null; S.history.clear(); S.depthSrc = null;
     S.names = meta.names ?? [];
     setupWorking();
     const N = S.W * S.H, same = meta.W === S.W && meta.H === S.H;
@@ -899,7 +900,7 @@ function bindUiMode() {
 // Paint over leftover marks on a single exported sheet: Heal replaces them with the
 // surrounding scenery (same fill and texture as hidden areas), Erase makes them
 // transparent, Restore undoes either. Stored per sheet in S.touch and applied by buildLayer.
-const touchUI = { i: -1, mode: 1, down: false, last: null, undo: [], stroke: null };
+const touchUI = { i: -1, mode: 1, down: false, last: null, hist: new History(20), stroke: null };
 
 /** Erase can move what's erased onto another layer instead of deleting it: -1 = delete. */
 function eraseTarget() { return touchUI.mode === 2 ? +$('#touchTo').value : -1; }
@@ -929,7 +930,7 @@ function openTouch(i) {
   touchUI.zoom.reset();
   S.touch ??= [];
   S.touch[i] ??= new Uint8Array(S.W * S.H);
-  Object.assign(touchUI, { i, undo: [], down: false });
+  Object.assign(touchUI, { i, hist: new History(20), down: false });
   $('#touchTitle').textContent = `Touch up ${layerFileName(i)}`;
   fillTouchTargets(i);
   syncTouchMode();
@@ -966,7 +967,7 @@ async function drawTouch() {
   $('#touchCanvas').getContext('2d').putImageData(img, 0, 0);
   $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H);
   const n = S.touch[i].reduce((a, v) => a + (v ? 1 : 0), 0);
-  $('#touchUndo').disabled = !touchUI.undo.length;
+  $('#touchUndo').disabled = !touchUI.hist.length;
   $('#touchInfo').textContent = n ? `${((n / (S.W * S.H)) * 100).toFixed(2)}% of this sheet touched up.` : 'Paint over any mark you want gone.';
 }
 
@@ -1004,19 +1005,18 @@ async function touchApplyMask(mask, what) {
     pushUndo();
     for (let p = 0; p < N; p++) if (mask[p] && S.labels[p] === i) { S.overrides[p] = to; n++; }
     if (!n) {
-      S.undo.pop(); updateEditButtons();
+      S.history.drop(); updateEditButtons();
       $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H);
       $('#touchInfo').textContent = `${what}, but none of it is on this sheet.`;
       return;
     }
-    touchUI.undo.push('move');
+    touchUI.hist.mark(S.touch[i], 'move');
     afterEdit();
     $('#touchInfo').textContent = `${what}: moved ${((n / N) * 100).toFixed(2)}% of the picture to layer ${to + 1}.`;
     await touchRebuild(true);
     return;
   }
-  touchUI.undo.push(S.touch[i].slice());
-  if (touchUI.undo.length > 20) touchUI.undo.shift();
+  touchUI.hist.push(S.touch[i]);
   const v = touchUI.mode;
   for (let p = 0; p < N; p++) if (mask[p]) { S.touch[i][p] = v; n++; }
   await touchRebuild();
@@ -1084,7 +1084,7 @@ async function touchSelEnd() {
     } else {
       // same spot again → next outline (smaller/larger), like Pick object's AI outline
       const a = touchUI.ai;
-      if (a && a.masks.length > 1 && Math.hypot(pt.x - a.x, pt.y - a.y) <= 6 * pt.s && touchUI.undo.length) {
+      if (a && a.masks.length > 1 && Math.hypot(pt.x - a.x, pt.y - a.y) <= 6 * pt.s && touchUI.hist.length) {
         touchUndo();
         a.idx = (a.idx + 1) % a.masks.length;
       } else {
@@ -1142,7 +1142,7 @@ async function touchEnd() {
     let n = 0;
     pushUndo();
     for (let p = 0; p < N; p++) if (st[p] && S.labels[p] === i) { S.overrides[p] = to; n++; }
-    if (!n) { S.undo.pop(); updateEditButtons(); touchUI.undo.pop(); $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); return; }
+    if (!n) { S.history.drop(); updateEditButtons(); touchUI.hist.drop(); $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); return; }
     afterEdit(); // relabels; every sheet is rebuilt
     $('#touchInfo').textContent = `Moved ${((n / N) * 100).toFixed(2)}% of the picture to layer ${to + 1}.`;
     await touchRebuild(true);
@@ -1171,10 +1171,9 @@ function touchKey(e) {
 }
 
 function touchUndo() {
-  if (!touchUI.undo.length) return;
-  const u = touchUI.undo.pop();
-  if (u === 'move') undo(); // a move to another layer lives in the main undo history
-  else S.touch[touchUI.i] = u;
+  if (!touchUI.hist.length) return;
+  // a move to another layer is recorded in the main history; heal/erase in this sheet's own
+  if (touchUI.hist.undo(S.touch[touchUI.i]) === 'move') undo();
   touchRebuild();
 }
 
@@ -1182,7 +1181,7 @@ function touchUndo() {
 function cancelStroke() {
   if (brush.down) { brush.down = false; undo(); }
   if (pickDrag.down) { pickDrag.down = false; $('#pickTrail').classList.add('hidden'); if (pickDrag.acc) { pickDrag.acc = null; undo(); } }
-  if (touchUI.down) { touchUI.down = false; touchUI.last = null; touchUI.stroke = null; const u = touchUI.undo.pop(); if (u && u !== 'move') S.touch[touchUI.i] = u; drawTouch(); }
+  if (touchUI.down) { touchUI.down = false; touchUI.last = null; touchUI.stroke = null; if (touchUI.hist.peek() === 'move') touchUI.hist.drop(); else touchUI.hist.undo(S.touch[touchUI.i]); drawTouch(); }
   if (touchUI.sel) { touchUI.sel = null; $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); }
 }
 
@@ -1193,9 +1192,8 @@ function bindTouch() {
     if (e.button !== 0 || touchUI.i < 0) return;
     stage.setPointerCapture(e.pointerId);
     if ($('#touchSelect').value !== 'brush') { touchSelStart(e); return; }
-    if (eraseTarget() >= 0) { touchUI.stroke = new Uint8Array(S.W * S.H); touchUI.undo.push('move'); }
-    else touchUI.undo.push(S.touch[touchUI.i].slice());
-    if (touchUI.undo.length > 20) touchUI.undo.shift();
+    if (eraseTarget() >= 0) { touchUI.stroke = new Uint8Array(S.W * S.H); touchUI.hist.mark(S.touch[touchUI.i], 'move'); }
+    else touchUI.hist.push(S.touch[touchUI.i]);
     touchUI.down = true;
     touchUI.last = null;
     touchMove(e);
@@ -1216,7 +1214,7 @@ function bindTouch() {
   $('#touchDone').onclick = closeTouch;
   $('#touchClear').onclick = () => {
     if (!S.touch[touchUI.i].some((v) => v)) return;
-    touchUI.undo.push(S.touch[touchUI.i].slice());
+    touchUI.hist.push(S.touch[touchUI.i]);
     S.touch[touchUI.i].fill(0);
     touchRebuild();
   };
@@ -1489,13 +1487,12 @@ function moveCursor(e) {
 }
 
 function pushUndo() {
-  S.undo.push(S.overrides.slice());
-  if (S.undo.length > 25) S.undo.shift();
+  S.history.push(S.overrides);
   updateEditButtons();
 }
 
 function updateEditButtons() {
-  $('#undoBtn').disabled = !S.undo.length;
+  $('#undoBtn').disabled = !S.history.length;
   $('#clearEditsBtn').disabled = !S.overrides || !S.overrides.some((v) => v >= 0);
 }
 
@@ -1511,8 +1508,8 @@ function afterEdit() {
 }
 
 function undo() {
-  if (!S.undo.length) return;
-  S.overrides = S.undo.pop();
+  if (!S.history.length) return;
+  S.history.undo(S.overrides);
   afterEdit();
 }
 
