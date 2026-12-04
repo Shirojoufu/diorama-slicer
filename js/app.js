@@ -1507,6 +1507,9 @@ function init() {
   bindOutputs();
   bindTouch();
   bindUiMode();
+  // phones and low-memory devices: a smaller working size keeps the tab from running out of memory
+  const small = Math.min(screen.width, screen.height) < 820 || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+  if (small) { $('#procSize').value = '1024'; $('#procSize').dispatchEvent(new Event('input')); }
 
   // ask on the first visit; if allowed, fetch the depth model now so the first photo is quick
   askModels().then((ok) => {
