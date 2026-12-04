@@ -1572,13 +1572,15 @@ function init() {
   $('#pdfBtn').onclick = downloadPdf;
   $('#viewerBtn').onclick = openInViewer;
   $('#cutBtn').onclick = downloadCutFiles;
-  $('#exampleBtn').onclick = async () => {
+  $$('[data-example]').forEach((b) => (b.onclick = async () => {
+    const name = b.dataset.example;
     busy.show('Loading the example…');
     try {
-      const blob = await (await fetch('samples/paper-whale.webp')).blob();
-      await openFile(new File([blob], 'paper-whale.webp', { type: 'image/webp' }));
+      const res = await fetch(`samples/${name}.webp`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await openFile(new File([await res.blob()], `${name}.webp`, { type: 'image/webp' }));
     } catch (err) { busy.hide(); setStatus('Could not load the example: ' + err.message, 'warn'); }
-  };
+  }));
   $('#loadDepthBtn').onclick = () => $('#depthInput').click();
   $('#depthInput').onchange = (e) => { loadDepthMap(e.target.files[0]); e.target.value = ''; };
   $('#redoDepthBtn').onclick = () => runDepth(true);

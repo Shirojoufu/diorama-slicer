@@ -143,7 +143,7 @@ export function kmeansCuts(hist, n) {
  * @param {Uint8ClampedArray} rgba picture, same size
  * @returns {{n: number, cuts: number[]}}
  */
-export function suggestLayers(depth, rgba, { maxK = 8, minN = 2, maxN = 10 } = {}) {
+export function suggestLayers(depth, rgba, { maxK = 8, minN = 2, maxN = 10, threshold = 0.72, mode = 'fine' } = {}) {
   const N = depth.length, B = 256;
   const hist = new Uint32Array(B);
   for (let p = 0; p < N; p++) hist[Math.min(B - 1, (depth[p] * B) | 0)]++;
@@ -175,16 +175,24 @@ export function suggestLayers(depth, rgba, { maxK = 8, minN = 2, maxN = 10 } = {
     for (let c = 0; c < 512; c++) col[c] = a.col[c] + b.col[c];
     return { n: a.n + b.n, s: a.s + b.s, s2: a.s2 + b.s2, col, hi: b.hi };
   };
+  const fineAlike = groups.slice(0, -1).map((g, k) => alike(g, groups[k + 1]));
+  if (mode === 'fine') {
+    // judge every boundary between the original thin slices on its own: no cascade
+    const keep = groups.slice(0, -1).map((g, k) => fineAlike[k] < threshold ? g.hi : null).filter((v) => v !== null);
+    while (keep.length + 1 > maxN) keep.splice(fineAlike.indexOf(Math.max(...fineAlike)), 1);
+    const n = Math.max(minN, keep.length + 1);
+    return { n, cuts: keep.length + 1 >= minN ? fixCuts(keep) : kmeansCuts(hist, n), fineAlike };
+  }
   for (;;) {
     let best = -1, bv = -1;
     for (let k = 0; k + 1 < groups.length; k++) { const v = alike(groups[k], groups[k + 1]); if (v > bv) { bv = v; best = k; } }
     const tooMany = groups.length > maxN;
-    if (best < 0 || groups.length <= minN || (bv < 0.6 && !tooMany)) break;
+    if (best < 0 || groups.length <= minN || (bv < threshold && !tooMany)) break;
     groups.splice(best, 2, merge(groups[best], groups[best + 1]));
   }
   const n = Math.max(minN, groups.length);
   const cuts = groups.length >= minN ? groups.slice(0, -1).map((g) => g.hi) : kmeansCuts(hist, n);
-  return { n, cuts: fixCuts(cuts) };
+  return { n, cuts: fixCuts(cuts), fineAlike };
 }
 
 export function fixCuts(cuts, gap = 0.004) {
