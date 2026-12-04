@@ -1,10 +1,10 @@
 // Monocular depth estimation in the browser with Depth Anything V2 (via Transformers.js).
-// The model (~25–100 MB) is downloaded once from the Hugging Face hub and cached by the browser.
+// The model (27 MB) is served from this site (models/) and cached by the browser; see ai-lib.js.
 // Images are processed locally; nothing is uploaded.
 
 // Exact versions are pinned so the code and weights that run are the ones this app was tested
 // with; a later change upstream can't alter (or break) what visitors download.
-const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+import { loadTransformers } from './ai-lib.js';
 const MODEL = 'onnx-community/depth-anything-v2-small';
 const REVISION = '4472b7362082ad9968fee890ca0f1e5aca36b93d';
 const MODEL_INPUT_MAX = 1024; // the model itself works at ~518 px; no need to send more
@@ -34,7 +34,7 @@ async function attempts() {
 }
 
 async function loadPipe(a) {
-  lib ??= await import(TRANSFORMERS_URL);
+  lib ??= await loadTransformers();
   const pipe = await lib.pipeline('depth-estimation', MODEL, {
     revision: REVISION,
     device: a.device,

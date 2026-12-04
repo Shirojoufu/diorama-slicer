@@ -4,7 +4,7 @@
 
 import { hasGpu } from './depth.js';
 
-const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1'; // pinned, as in depth.js
+import { loadTransformers } from './ai-lib.js';
 const MODEL = 'Xenova/slimsam-77-uniform';
 const REVISION = '5850ab45f587c112167512ffef949107115e26a0';
 
@@ -12,7 +12,7 @@ let lib = null, model = null, processor = null, device = null;
 let cache = null; // { key, image, embeddings }
 
 async function load(onProgress) {
-  lib ??= await import(TRANSFORMERS_URL);
+  lib ??= await loadTransformers();
   if (!model) {
     const progress_callback = (e) => onProgress?.(e);
     processor = await lib.AutoProcessor.from_pretrained(MODEL, { revision: REVISION, progress_callback });

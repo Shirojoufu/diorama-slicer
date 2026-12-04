@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# downloaded files stay byte-for-byte as published (checksums are verified against them)
+models/** -text
+vendor/** -text
