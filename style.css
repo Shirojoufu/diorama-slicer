@@ -203,3 +203,7 @@ header .modeSwitch button.on { background: var(--accent-2); color: #fff; }
 #layerList .sheetName:hover, #layerList .sheetName:focus { border-color: var(--line); background: var(--bg); outline: none; }
 #layerList .sheetName::placeholder { color: #5d6472; }
 #drop button { margin: 4px 4px 0; }
+.zoomBar { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 2px; background: #1b1e24e6; border: 1px solid var(--line); border-radius: 8px; padding: 3px; z-index: 4; font-size: 12.5px; }
+.zoomBar button { padding: 3px 9px; border: 0; background: transparent; }
+.zoomBar .pct { min-width: 46px; text-align: center; color: var(--dim); }
+#view, #touchWrap { transform-origin: 50% 50%; }

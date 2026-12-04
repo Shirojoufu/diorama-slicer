@@ -6,6 +6,7 @@ import { estimateDepth, preloadDepth } from './depth.js';
 import { askModels } from './consent.js';
 import { makeZip, readZip } from './zip.js';
 import { GLView } from './gl.js';
+import { Zoom } from './zoom.js';
 import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
 const $ = (s) => document.querySelector(s);
@@ -141,6 +142,7 @@ function setupWorking() {
   if (!S.overrides) S.overrides = new Int8Array(W * H).fill(-1);
   if (S.W !== W || S.H !== H) S.undo = [];
 
+  if (S.W !== W || S.H !== H) S.zoom?.reset();
   S.W = W; S.H = H;
   S.col = null; // colour channels for the object picker, built on first use
   resetSegment();
@@ -428,6 +430,7 @@ function setView(v) {
   $$('#viewTabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
   const has = !!S.source;
   const built = v === '3d' || v === 'sheets';
+  S.zoom?.bar.classList.toggle('hidden', !S.source || built);
   $('#view').classList.toggle('hidden', !has || built);
   $('#preview3d').classList.toggle('hidden', !has || v !== '3d');
   $('#sheets').classList.toggle('hidden', !has || v !== 'sheets');
@@ -821,6 +824,8 @@ function syncTouchMode() {
 }
 
 function openTouch(i) {
+  touchUI.zoom ??= new Zoom($('#touchWrap'), $('#touchStage'), () => $('#touchCursor').classList.add('hidden'));
+  touchUI.zoom.reset();
   S.touch ??= [];
   S.touch[i] ??= new Uint8Array(S.W * S.H);
   Object.assign(touchUI, { i, undo: [], down: false });
@@ -1072,8 +1077,17 @@ function touchUndo() {
   touchRebuild();
 }
 
+/** Two fingers turned a stroke into a pinch: drop the stroke the first finger started. */
+function cancelStroke() {
+  if (brush.down) { brush.down = false; undo(); }
+  if (pickDrag.down) { pickDrag.down = false; $('#pickTrail').classList.add('hidden'); if (pickDrag.acc) { pickDrag.acc = null; undo(); } }
+  if (touchUI.down) { touchUI.down = false; touchUI.last = null; touchUI.stroke = null; const u = touchUI.undo.pop(); if (u && u !== 'move') S.touch[touchUI.i] = u; drawTouch(); }
+  if (touchUI.sel) { touchUI.sel = null; $('#touchMask').getContext('2d').clearRect(0, 0, S.W, S.H); }
+}
+
 function bindTouch() {
   const stage = $('#touchStage');
+  stage.addEventListener('zoomgesture', cancelStroke);
   stage.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || touchUI.i < 0) return;
     stage.setPointerCapture(e.pointerId);
@@ -1429,6 +1443,9 @@ function bindOutputs() {
 function init() {
   try {
     S.gl = new GLView($('#view'));
+    S.zoom = new Zoom($('#view'), $('#viewport'), () => $('#brushCursor').classList.add('hidden'));
+    $('#viewport').addEventListener('zoomgesture', cancelStroke);
+    S.zoom.bar.classList.add('hidden');
   } catch (e) {
     $('#drop').innerHTML = `<div><p class="big">WebGL2 isn't available</p><p>${e.message}</p><p class="hint">Try a recent Chrome, Edge, Firefox or Safari.</p></div>`;
     $('#openBtn').disabled = true;
