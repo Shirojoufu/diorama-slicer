@@ -648,6 +648,49 @@ async function downloadZip() {
   busy.hide();
 }
 
+// ───────────────────────── open in Diorama Viewer ─────────────────────────
+// Opens the viewer in a new tab (synchronously, inside the click, so it isn't blocked as a
+// pop-up), builds the sheets meanwhile, and posts them as PNGs once the viewer says it's
+// ready. On GitHub Pages both apps share an origin; locally (or for testing) a ?viewer=
+// address can point at another copy.
+function viewerUrl() {
+  const custom = new URLSearchParams(location.search).get('viewer');
+  if (custom && /^https?:\/\//.test(custom)) return new URL(custom);
+  return new URL(location.hostname.endsWith('github.io') ? '/diorama-viewer/' : 'https://shirojoufu.github.io/diorama-viewer/', location.href);
+}
+
+async function openInViewer() {
+  const url = viewerUrl();
+  url.searchParams.set('from', 'diorama-slicer');
+  const win = window.open(url.href, '_blank');
+  if (!win) { setStatus('The browser blocked the new tab. Allow pop-ups for this site, or download the ZIP and drop the layers onto Diorama Viewer.', 'warn'); return; }
+  let ready = false, sent = false, files = null;
+  const send = () => {
+    if (!ready || !files || sent) return;
+    sent = true;
+    // back to front; file names keep the 01-, 02- order prefix and carry the sheet names
+    win.postMessage({ type: 'diorama-layers', title: S.name, files }, url.origin);
+    setStatus(`Sent ${files.length} sheets to Diorama Viewer.`, 'ok');
+    removeEventListener('message', onMsg);
+  };
+  const onMsg = (e) => {
+    if (e.source === win && e.origin === url.origin && e.data?.type === 'diorama-viewer-ready') { ready = true; send(); }
+  };
+  addEventListener('message', onMsg);
+  // no answer after a few seconds: say so (keep listening a while in case it's just slow)
+  setTimeout(() => {
+    if (!ready) setStatus("Diorama Viewer hasn't answered. If its tab stays empty, use Download all layers (.zip) and drop the layers onto the viewer instead.", 'warn');
+  }, 10000);
+  setTimeout(() => removeEventListener('message', onMsg), 120000);
+  const layers = await getLayers('Preparing sheets for the viewer…');
+  const out = [];
+  for (let i = 0; i < layers.length; i++) {
+    out.push({ name: layerFileName(i), sheet: sheetName(i) || `Layer ${i + 1}`, blob: await toPng(canvasFromImageData(layers[i])) });
+  }
+  files = out;
+  send();
+}
+
 // ───────────────────────── printing and cutting ─────────────────────────
 const sheetLabel = (i) => `Sheet ${i + 1} of ${S.n}${sheetName(i) ? ' - ' + sheetName(i) : layerTag(i) ? ' (' + layerTag(i) + ')' : ''}. Stack in number order: 1 at the back.`;
 
@@ -1527,6 +1570,7 @@ function init() {
   $('#projectInput').onchange = (e) => { if (e.target.files[0]) openProject(e.target.files[0]); e.target.value = ''; };
   $('#saveBtn').onclick = saveProject;
   $('#pdfBtn').onclick = downloadPdf;
+  $('#viewerBtn').onclick = openInViewer;
   $('#cutBtn').onclick = downloadCutFiles;
   $('#exampleBtn').onclick = async () => {
     busy.show('Loading the example…');
