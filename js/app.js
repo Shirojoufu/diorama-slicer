@@ -92,6 +92,11 @@ function setStatus(text, cls = '') {
   el.className = 'status ' + cls;
 }
 
+/** Buttons that need a picture: turned on once one is open (photo, example or project). */
+function enablePictureButtons() {
+  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => (b.disabled = false));
+}
+
 // ───────────────────────── loading ─────────────────────────
 async function openFile(file) {
   if (file && file.name?.toLowerCase().endsWith(PROJECT_EXT)) return openProject(file);
@@ -113,7 +118,7 @@ async function openFile(file) {
   S.active = 0;
   setupWorking();
   $('#drop').classList.add('hidden');
-  $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => b && (b.disabled = false));
+  enablePictureButtons();
   setView(S.view === '3d' ? 'layers' : S.view);
   await runDepth();
 }
@@ -816,7 +821,7 @@ async function openProject(file) {
     prepareDepth();
     S.cuts = meta.cuts?.length === S.n - 1 ? meta.cuts : kmeansCuts(S.hist, S.n);
     $('#drop').classList.add('hidden');
-    $$('#redoDepthBtn, #loadDepthBtn, #autoBtn, #zipBtn, #depthBtn, #saveBtn, #cutBtn, #pdfBtn, #viewerBtn').forEach((b) => b && (b.disabled = false));
+    enablePictureButtons();
     const blank = $('#startFrom').value === 'blank';
     $('#depthCuts').classList.toggle('hidden', blank);
     $('#hist').classList.toggle('hidden', blank);

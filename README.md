@@ -47,7 +47,7 @@ python -m http.server 8000
 ## Deploy to GitHub Pages
 
 1. Push this repo to GitHub.
-2. Go to **Settings → Pages → Build and deployment**, set *Source: Deploy from a branch*, then choose *Branch: `main`* and folder `/ (root)`.
+2. Go to **Settings → Pages → Build and deployment** and set *Source: GitHub Actions*. The workflow in `.github/workflows/pages.yml` then checks the scripts and publishes the site on every push to `main`.
 3. The site is published at `https://<user>.github.io/<repo>/`.
 
 `.nojekyll` is included so Pages serves the files as they are.
