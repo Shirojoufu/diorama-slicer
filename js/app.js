@@ -448,6 +448,7 @@ function exportOptions() {
     solidBack: $('#solidBack').checked,
     fillHidden: $('#fillHidden').checked,
     cleanEdge: num('cleanEdge'),
+    extend: num('extend'),
     texture: $('#texture').checked,
     bleed: num('bleed'),
     border: num('border'),
@@ -467,6 +468,12 @@ function buildLayer(i, o = exportOptions()) {
     const L = labels[p];
     if (L === i) own++;
     if (whole || (o.cumulative ? L >= i : L === i)) { region[p] = 1; inRegion++; }
+  }
+  // "Extend layers behind objects": carry this sheet on behind whatever is in front of it,
+  // filled with matching scenery, so a gap doesn't show when the stack is seen from an angle
+  if (o.extend > 0 && o.fillHidden && !whole && !o.cumulative && own > 0 && i < S.n - 1) {
+    const dOwn = distanceFrom(Uint8Array.from(labels, (L) => (L === i ? 1 : 0)), W, H);
+    for (let p = 0; p < N; p++) if (!region[p] && labels[p] > i && dOwn[p] <= o.extend) { region[p] = 1; inRegion++; }
   }
   const out = new ImageData(W, H);
   const px = out.data;
@@ -1430,9 +1437,9 @@ function bindOutputs() {
     despeckle: (v) => (+v ? v + ' px' : 'off'),
     smooth: (v) => v + ' px', snap: (v) => (v > 0 ? v + ' px' : 'off'), count: (v) => v,
     specks: (v) => (v > 0 ? `${v}×${v} px` : 'off'), brushSize: (v) => v + ' px', pickTol: (v) => v,
-    bleed: (v) => v + ' px', autoTol: (v) => v, cleanEdge: (v) => (+v ? v + ' px' : 'off'), border: (v) => v + ' px', feather: (v) => v + ' px',
+    bleed: (v) => v + ' px', autoTol: (v) => v, cleanEdge: (v) => (+v ? v + ' px' : 'off'), extend: (v) => (+v ? v + ' px' : 'off'), border: (v) => v + ' px', feather: (v) => v + ' px',
   };
-  const outId = { autoTol: 'autoTolOut', cleanEdge: 'cleanEdgeOut', pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
+  const outId = { autoTol: 'autoTolOut', cleanEdge: 'cleanEdgeOut', extend: 'extendOut', pickTol: 'pickTolOut', despeckle: 'despeckleOut', colour: 'colourOut', outline: 'outlineOut', count: 'countOut', specks: 'specksOut', smooth: 'smoothOut', snap: 'snapOut', brushSize: 'brushOut', bleed: 'bleedOut', border: 'borderOut', feather: 'featherOut' };
   for (const [id, f] of Object.entries(fmt)) {
     const upd = () => { $('#' + outId[id]).textContent = f($('#' + id).value); };
     $('#' + id).addEventListener('input', upd);
@@ -1529,6 +1536,7 @@ function init() {
   $('#startFrom').onchange = () => {
     const blank = $('#startFrom').value === 'blank';
     $('#depthCuts').classList.toggle('hidden', blank);
+    $('#artHint').classList.toggle('hidden', blank);
     $('#hist').classList.toggle('hidden', blank); // depth cuts don't apply when every object is picked by hand
     if (blank) $('#suggest').classList.add('hidden'); else showSuggestion();
     if (blank && S.brushMode !== 'pick') $('#brushMode button[data-mode="pick"]').click();
@@ -1627,12 +1635,12 @@ function init() {
 
   // export
   const PRESETS = {
-    card: { style: 'cumulative', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 4, border: 0, feather: 0, cutLine: false },
+    card: { style: 'cumulative', solidBack: true, fillHidden: true, cleanEdge: 10, extend: 0, bleed: 4, border: 0, feather: 0, cutLine: false },
     // each sheet carries only its own pixels, like the Paper Whale sample; clear perspex shows the layers behind
-    perspex: { style: 'exact', solidBack: true, fillHidden: true, cleanEdge: 10, bleed: 2, border: 0, feather: 0, cutLine: false },
+    perspex: { style: 'exact', solidBack: true, fillHidden: true, cleanEdge: 10, extend: 20, bleed: 2, border: 0, feather: 0, cutLine: false },
     // every sheet is the untouched picture from its depth forward: nothing cut out under the
     // layer on top and nothing painted in, so the sheets stack like copies of the original
-    original: { style: 'cumulative', solidBack: true, fillHidden: false, cleanEdge: 0, bleed: 0, border: 0, feather: 0, cutLine: false },
+    original: { style: 'cumulative', solidBack: true, fillHidden: false, cleanEdge: 0, extend: 0, bleed: 0, border: 0, feather: 0, cutLine: false },
   };
   $('#preset').onchange = () => {
     const p = PRESETS[$('#preset').value];
@@ -1644,7 +1652,7 @@ function init() {
     }
     invalidate();
   };
-  for (const id of ['style', 'solidBack', 'fillHidden', 'texture', 'cleanEdge', 'bleed', 'border', 'feather', 'cutLine']) {
+  for (const id of ['style', 'solidBack', 'fillHidden', 'texture', 'cleanEdge', 'extend', 'bleed', 'border', 'feather', 'cutLine']) {
     $('#' + id).addEventListener('change', () => { $('#preset').value = 'custom'; invalidate(); });
   }
   $('#zipBtn').onclick = downloadZip;

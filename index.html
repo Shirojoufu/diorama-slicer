@@ -62,6 +62,7 @@
             <option value="blank">Blank background (I'll pick each object)</option>
           </select>
         </label>
+        <p class="hint" id="artHint">Drawing or artwork? The depth guess is made for photos and often gets the order wrong. <b>Blank background</b> lets you put each object on the sheet you want.</p>
         <label class="field">
           <span>Number of layers <output id="countOut"></output></span>
           <input type="range" id="count" min="2" max="10" value="4">
@@ -244,6 +245,10 @@
         <label class="field adv" title="Also replaces each layer's pixels this close to anything in front of it with the clean fill, so no light outline of the front object is left behind it">
           <span>Clean edges behind objects <output id="cleanEdgeOut"></output></span>
           <input type="range" id="cleanEdge" min="0" max="40" value="10">
+        </label>
+        <label class="field adv" title="Each sheet carries on this far behind the objects in front of it, filled with matching scenery, so there's no see-through gap when the diorama is viewed from an angle">
+          <span>Extend layers behind objects <output id="extendOut"></output></span>
+          <input type="range" id="extend" min="0" max="80" value="20">
         </label>
         <label class="field adv">
           <span>Bleed (overlap) <output id="bleedOut"></output></span>
