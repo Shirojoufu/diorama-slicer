@@ -7,6 +7,7 @@ import { askModels } from './consent.js';
 import { makeZip, readZip } from './zip.js';
 import { GLView } from './gl.js';
 import { Zoom } from './zoom.js';
+import { layout, traceOutlines, sheetSvg, makePdf } from './print.js';
 import { outlinesFor, resetSegment, segmentLoaded } from './segment.js';
 
 const $ = (s) => document.querySelector(s);
@@ -644,6 +645,51 @@ async function downloadZip() {
   ].join('\r\n');
   files.push({ name: 'HOW-TO-BUILD.txt', data: new TextEncoder().encode(notes) });
   downloadBlob(makeZip(files), `${S.name}_diorama_layers.zip`);
+  busy.hide();
+}
+
+// ───────────────────────── printing and cutting ─────────────────────────
+const sheetLabel = (i) => `Sheet ${i + 1} of ${S.n}${sheetName(i) ? ' - ' + sheetName(i) : layerTag(i) ? ' (' + layerTag(i) + ')' : ''}. Stack in number order: 1 at the back.`;
+
+/** One page per sheet at the chosen print size, all at the same scale, with corner marks. */
+async function downloadPdf() {
+  const layers = await getLayers(), size = $('#printSize').value, L = layout(size, S.W, S.H), pages = [];
+  for (let i = 0; i < layers.length; i++) {
+    busy.show('Making the PDF…', `Sheet ${i + 1} of ${layers.length}`, i / layers.length);
+    await nextFrame();
+    const c = document.createElement('canvas');
+    c.width = S.W; c.height = S.H;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, S.W, S.H); // see-through parts print as plain paper
+    ctx.drawImage(canvasFromImageData(layers[i]), 0, 0);
+    const jpeg = new Uint8Array(await (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92))).arrayBuffer());
+    pages.push({ jpeg, w: S.W, h: S.H, label: sheetLabel(i) });
+  }
+  downloadBlob(makePdf(pages, L, `${S.name} - diorama sheets`), `${S.name}_print_${size}.pdf`);
+  busy.hide();
+  setStatus(`PDF ready: ${layers.length} pages at ${size.toUpperCase()}, ${Math.round(L.w)} x ${Math.round(L.h)} mm per sheet. Print at 100% ("actual size"), not "fit to page".`, 'ok');
+}
+
+/** SVG cut lines for each sheet, in mm, lining up with the PDF pages. */
+async function downloadCutFiles() {
+  const layers = await getLayers(), size = $('#printSize').value, L = layout(size, S.W, S.H), files = [];
+  for (let i = 0; i < layers.length; i++) {
+    busy.show('Tracing cut lines…', `Sheet ${i + 1} of ${layers.length}`, i / layers.length);
+    await nextFrame();
+    const loops = traceOutlines(layers[i].data, S.W, S.H, { minArea: Math.max(30, S.W * S.H * 0.00005) });
+    files.push({ name: `cut/${layerFileName(i, 'svg')}`, data: new TextEncoder().encode(sheetSvg(loops, L, sheetLabel(i))) });
+  }
+  const notes = [
+    `Cut lines for "${S.name}": one SVG per sheet, ${size.toUpperCase()} page, ${Math.round(L.w)} x ${Math.round(L.h)} mm picture.`,
+    '',
+    'The red line is the cut. The black corner marks match the printable PDF made at the same print size,',
+    'so you can print the PDF, then load the matching SVG into Cricut Design Space, Silhouette Studio or a',
+    'laser cutter and cut along the picture. Import at 100% scale (the files are in millimetres).',
+    '',
+    '01 is the back sheet. Stack in number order with spacers between the sheets.',
+  ].join('\r\n');
+  files.push({ name: 'cut/README.txt', data: new TextEncoder().encode(notes) });
+  downloadBlob(makeZip(files), `${S.name}_cut_files_${size}.zip`);
   busy.hide();
 }
 
@@ -1477,6 +1523,8 @@ function init() {
   $('#openProjectBtn').onclick = () => $('#projectInput').click();
   $('#projectInput').onchange = (e) => { if (e.target.files[0]) openProject(e.target.files[0]); e.target.value = ''; };
   $('#saveBtn').onclick = saveProject;
+  $('#pdfBtn').onclick = downloadPdf;
+  $('#cutBtn').onclick = downloadCutFiles;
   $('#exampleBtn').onclick = async () => {
     busy.show('Loading the example…');
     try {
