@@ -79,8 +79,13 @@ You need WebGL2, which every current browser has. WebGPU makes depth estimation 
 | `js/zoom.js` | Zoom and pan |
 | `js/ai-lib.js` | Loads Transformers.js and the models from this site |
 | `vendor/transformers-3.8.1/` | Transformers.js 3.8.1 (from npm) and its WebAssembly runtime |
+| `vendor/goatcounter/` | GoatCounter's visit counter |
 | `models/` | Depth Anything V2 Small (8-bit) and SlimSAM, verified copies of the Hugging Face files |
 | `samples/` | The Paper Whale example |
+
+## Visit counts
+
+The published site counts visits with [GoatCounter](https://www.goatcounter.com), which doesn't use cookies. Its script is vendored in [vendor/goatcounter/](vendor/goatcounter/count.js) (`count.v5.js`, unmodified, ISC licence), so no outside code runs on the page. It records the page, the referring page, the browser, the screen size and an approximate location, and never anything about your images. Copies opened from disk or a local server aren't counted. If you host your own copy, remove the script tag or put in your own GoatCounter address.
 
 ## Licence
 
